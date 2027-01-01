@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -276,25 +277,36 @@ func TestMachineEventsOfRoutes(t *testing.T) {
 }
 
 // A problem with the log must never keep a machine out, and the subscribers
-// have to learn that something is missing.
+// have to learn that something is missing, also after a crash.
 func TestMachineJoinsWithoutItsEvent(t *testing.T) {
 	app := eventsApp(t, true)
 	user(t, app, "one")
 	key := preAuthKey(t, app, "one", true, false)
+	rename := func(from, to string) {
+		require.NoError(t, app.db.Exec("ALTER TABLE "+from+" RENAME TO "+to).Error)
+	}
 
-	require.NoError(t, app.db.Exec("ALTER TABLE machine_events RENAME TO away").Error)
+	rename("machine_events", "away")
+	assert.NotZero(t, join(t, app, "first", key).ID)
+	assert.NotZero(t, join(t, app, "second", key).ID)
+	app.recordMissingMachineEvents()
+	assert.Zero(t, app.machineEvents.missing.Load(), "it is in the database")
 
-	first, second := join(t, app, "first", key), join(t, app, "second", key)
-	assert.NotZero(t, first.ID)
-	assert.NotZero(t, second.ID)
+	// Not even the gap can be stored.
+	rename("machine_event_gaps", "gaps_away")
+	assert.NotZero(t, join(t, app, "third", key).ID)
+	assert.EqualValues(t, 1, app.machineEvents.missing.Load())
+	rename("gaps_away", "machine_event_gaps")
 
 	app.recordMissingMachineEvents()
-	assert.EqualValues(t, 2, app.machineEvents.missing.Load())
+	assert.EqualValues(t, 1, app.machineEvents.missing.Load())
+	rename("away", "machine_events")
 
-	require.NoError(t, app.db.Exec("ALTER TABLE away RENAME TO machine_events").Error)
+	// A crash forgets what is in memory, but not the gap.
+	app.machineEvents = newMachineEventLog(app.cfg.MachineEvents)
 	app.recordMissingMachineEvents()
 	app.recordMissingMachineEvents()
-	join(t, app, "third", key)
+	join(t, app, "fourth", key)
 
 	events := stored(t, app)
 	require.Equal(t, []v1.MachineEventType{missing, registered}, types(events))
@@ -580,37 +592,144 @@ func TestNoEventIsSkippedWhenManyJoinAtOnce(t *testing.T) {
 	assert.Zero(t, app.machineEvents.missing.Load())
 }
 
-// After a while with a server that doesn't keep the log, nobody knows what
-// happened. The log has to say so.
+// After a while without the log, nobody knows what happened. The log has to say
+// so.
 func TestLogSaysThatItWasNotKept(t *testing.T) {
 	app := eventsApp(t, true)
-	user(t, app, "one")
-	machine := join(t, app, "box", preAuthKey(t, app, "one", true, false))
 	before, err := app.machineEventPosition(context.Background())
 	require.NoError(t, err)
 
-	seen := func(at time.Time) {
-		machine.LastSeen = &at
-		require.NoError(t, app.TouchMachine(machine))
-		require.NoError(t, app.initMachineEvents())
-	}
-
 	// A normal restart.
-	seen(time.Now())
-	assert.Len(t, stored(t, app), 1)
+	require.NoError(t, app.initMachineEvents())
+	assert.Empty(t, stored(t, app))
 
 	require.NoError(t, app.db.Model(&MachineEventLog{}).Where("id = 1").
-		Update("alive_at", time.Now().UTC().Add(-time.Hour)).Error)
-	seen(time.Now())
-	seen(time.Now())
+		Update("alive_at", time.Now().UTC().Add(-2*machineEventsSilence)).Error)
+	require.NoError(t, app.initMachineEvents())
+	require.NoError(t, app.initMachineEvents())
 
 	events := stored(t, app)
-	require.Equal(t, []v1.MachineEventType{registered, missing}, types(events))
-	assert.Zero(t, events[1].Missing)
+	require.Equal(t, []v1.MachineEventType{missing}, types(events))
+	assert.Zero(t, events[0].Missing)
 
 	after, err := app.machineEventPosition(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, before.GetLogId(), after.GetLogId())
+}
+
+const (
+	writerEnv  = "HEADSCALE_TEST_WRITER"
+	perProcess = 100
+
+	expiredMachines = 30
+)
+
+// During a rolling update, two servers write to the same log.
+func TestTwoProcessesWriteOneLog(t *testing.T) {
+	if name := os.Getenv(writerEnv); name != "" {
+		writeMachines(t, name)
+
+		return
+	}
+
+	if os.Getenv("HEADSCALE_TEST_POSTGRES") == "" {
+		t.Skip("needs PostgreSQL")
+	}
+
+	app := eventsApp(t, true)
+	user(t, app, "one")
+	preAuthKey(t, app, "one", true, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	ready := make(chan struct{})
+
+	var writers sync.WaitGroup
+	for _, name := range []string{"a", "b"} {
+		writers.Add(1)
+
+		go func() {
+			defer writers.Done()
+
+			<-ready
+
+			command := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$") //nolint:gosec // This test itself.
+			command.Env = append(os.Environ(), writerEnv+"="+name)
+			output, err := command.CombinedOutput()
+			assert.NoError(t, err, string(output))
+		}()
+	}
+
+	// These have expired. Each process finds all of them.
+	past := time.Now().UTC().Add(-time.Minute)
+	for i := range expiredMachines {
+		machine := join(t, app, fmt.Sprintf("old-%d", i), &PreAuthKey{ID: 1, UserID: 1})
+		require.NoError(t, app.db.Model(machine).Update("expiry", past).Error)
+	}
+
+	close(ready)
+
+	// Read all the time, so that an event would be skipped if the numbers were
+	// not in the order of the commits.
+	go func() {
+		for ctx.Err() == nil {
+			app.machineEvents.notify()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	const all = 2*perProcess + 2*expiredMachines
+
+	var last uint64
+
+	ends := make(map[uint64]int)
+
+	err := app.watchMachineEvents(ctx, &v1.WatchMachineEventsRequest{},
+		func(answer *v1.WatchMachineEventsResponse) error {
+			if event := answer.GetEvent(); event != nil {
+				assert.Equal(t, last+1, event.GetSequence())
+
+				if event.GetType() == expired {
+					ends[event.GetMachineId()]++
+				}
+
+				if last = event.GetSequence(); last == all {
+					return context.Canceled
+				}
+			}
+
+			return nil
+		})
+	require.ErrorIs(t, err, context.Canceled)
+	writers.Wait()
+	assert.Len(t, stored(t, app), all)
+	assert.Len(t, ends, expiredMachines)
+
+	for _, times := range ends {
+		assert.Equal(t, 1, times)
+	}
+}
+
+func writeMachines(t *testing.T, name string) {
+	t.Helper()
+
+	app := &Headscale{
+		cfg: &Config{MachineEvents: MachineEventsConfig{Enabled: true}}, dbType: Postgres,
+		dbString: os.Getenv("HEADSCALE_TEST_POSTGRES"),
+	}
+	require.NoError(t, app.initDB())
+	app.machineEvents = newMachineEventLog(app.cfg.MachineEvents)
+
+	for i := range perProcess {
+		if i%5 == 0 {
+			require.NoError(t, app.recordOverlookedExpiries(time.Now()))
+		}
+
+		id := fmt.Sprintf("%s-%d", name, i)
+		machine := &Machine{MachineKey: id, Hostname: id, GivenName: id, UserID: 1, AuthKeyID: 1}
+		require.NoError(t, app.saveMachine(machine, newMachineEvent(registered, machine)))
+	}
 }
 
 func TestRegisterWithAnotherKeyIsReported(t *testing.T) {

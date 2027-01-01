@@ -29,8 +29,8 @@ enum MachineEventType {
     MACHINE_EVENT_TYPE_ROUTE_DISABLED     = 12;
     MACHINE_EVENT_TYPE_ROUTE_DELETED      = 13;
     // Something happened before this that is not in the log. missing says how
-    // many events could not be stored. It is 0 if nobody knows, because a server
-    // without the log was running in the meantime.
+    // many events could not be stored. It is 0 if nobody knows, because nobody kept
+    // the log for a while: a server without it may have been running.
     MACHINE_EVENT_TYPE_EVENTS_MISSING     = 14;
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,8 +35,7 @@ const (
 	// After this time a client has to connect and authenticate again.
 	machineEventsMaxStream = time.Hour
 
-	// Machines that were seen so long after our last sign of life were seen by
-	// a server without the log.
+	// If nobody kept the log for longer than this, it may have a gap.
 	machineEventsSilence = time.Minute
 
 	// An expiry that the expiry worker did not handle is recorded afterwards,
@@ -57,6 +57,15 @@ type MachineEventLog struct {
 	Newest  uint64 `gorm:"not null"`
 	Removed uint64 `gorm:"not null"`
 	AliveAt time.Time
+}
+
+// MachineEventGap stands for events that could not be stored. It is written in
+// the transaction of their change, so a restart doesn't forget it, and becomes
+// an entry of the log soon after.
+type MachineEventGap struct {
+	ID        uint64 `gorm:"primaryKey"`
+	CreatedAt time.Time
+	Missing   uint64
 }
 
 // MachineEvent is a row of the append-only log of what happened to machines. It
@@ -91,7 +100,8 @@ type MachineEvent struct {
 	Missing uint64
 }
 
-// machineEventLog wakes the subscribers and remembers what could not be stored.
+// machineEventLog wakes the subscribers. missing counts the events for which not
+// even a gap could be stored.
 // The events themselves are only in the database, so a subscriber that is slow
 // or dead holds nothing up.
 type machineEventLog struct {
@@ -139,7 +149,7 @@ func (l *machineEventLog) next() <-chan struct{} {
 
 // initMachineEvents makes the tables. An older version ignores them.
 func (h *Headscale) initMachineEvents() error {
-	if err := h.db.AutoMigrate(&MachineEventLog{}, &MachineEvent{}); err != nil {
+	if err := h.db.AutoMigrate(&MachineEventLog{}, &MachineEvent{}, &MachineEventGap{}); err != nil {
 		return err
 	}
 
@@ -158,8 +168,9 @@ func (h *Headscale) initMachineEvents() error {
 	return h.recordSilence()
 }
 
-// recordSilence notes a gap in the log if machines were seen while nobody kept
-// it, for example by an older version.
+// recordSilence notes a gap in the log if nobody kept it for a while. An older
+// version may have been running: nobody can tell, so the log says it. If that
+// was shorter than machineEventsSilence, it is not noticed.
 func (h *Headscale) recordSilence() error {
 	return h.db.Transaction(func(tx *gorm.DB) error {
 		state, err := machineEventState(tx)
@@ -167,14 +178,7 @@ func (h *Headscale) recordSilence() error {
 			return err
 		}
 
-		var seen int64
-		if err := tx.Model(&Machine{}).
-			Where("last_seen > ?", state.AliveAt.UTC().Add(machineEventsSilence)).
-			Count(&seen).Error; err != nil {
-			return err
-		}
-
-		if seen > 0 {
+		if time.Since(state.AliveAt) > machineEventsSilence {
 			if err := h.appendMachineEvents(tx, []*MachineEvent{missingEvent(0)}); err != nil {
 				return err
 			}
@@ -317,8 +321,12 @@ func newRouteEvent(what v1.MachineEventType, route *Route, machine *Machine) *Ma
 }
 
 // recordMachineEvents runs change and stores its events in one transaction.
-// change must only use the database that it gets. If the events can't be
-// stored, the change still counts: a log must never keep a machine out.
+// change must only use the database that it gets.
+//
+// It fails open: if the events can't be stored, the change still counts, because
+// a log must never keep a machine out. What is missing is stored as a gap in the
+// same transaction. If that fails as well, it is only counted in memory, and a
+// crash before the next round of maintenance forgets it.
 func (h *Headscale) recordMachineEvents(
 	change func(tx *gorm.DB) ([]*MachineEvent, error),
 ) error {
@@ -329,8 +337,9 @@ func (h *Headscale) recordMachineEvents(
 	}
 
 	var (
-		events []*MachineEvent
-		failed error
+		events     []*MachineEvent
+		failed     error
+		gapMissing bool
 	)
 
 	err := h.db.Transaction(func(tx *gorm.DB) error {
@@ -343,6 +352,11 @@ func (h *Headscale) recordMachineEvents(
 		failed = tx.Transaction(func(tx *gorm.DB) error {
 			return h.appendMachineEvents(tx, events)
 		})
+		if failed != nil {
+			gapMissing = tx.Transaction(func(tx *gorm.DB) error {
+				return tx.Create(&MachineEventGap{Missing: uint64(len(events))}).Error
+			}) != nil
+		}
 
 		return nil
 	})
@@ -351,7 +365,10 @@ func (h *Headscale) recordMachineEvents(
 	}
 
 	if failed != nil {
-		h.machineEvents.missing.Add(uint64(len(events)))
+		if gapMissing {
+			h.machineEvents.missing.Add(uint64(len(events)))
+		}
+
 		machineEventsFailed.Add(float64(len(events)))
 		log.Error().Err(failed).Int("events", len(events)).Msg("Failed to store machine events")
 
@@ -359,6 +376,11 @@ func (h *Headscale) recordMachineEvents(
 	}
 
 	for _, event := range events {
+		// An expiry that was known already has no number.
+		if event.ID == 0 {
+			continue
+		}
+
 		machineEventsStored.WithLabelValues(event.eventType().String()).Inc()
 	}
 
@@ -378,7 +400,11 @@ func (h *Headscale) appendMachineEvents(tx *gorm.DB, events []*MachineEvent) err
 		if err := tx.Exec("SET LOCAL lock_timeout = '" + machineEventsLockTimeout + "'").Error; err != nil {
 			return err
 		}
+	}
 
+	events, err := h.withoutKnownExpiries(tx, events)
+	if err != nil || len(events) == 0 {
+		return err
 	}
 
 	// The row stays locked until the commit, so this has to be the last thing
@@ -401,6 +427,64 @@ func (h *Headscale) appendMachineEvents(tx *gorm.DB, events []*MachineEvent) err
 	}
 
 	return tx.Create(&events).Error
+}
+
+// withoutKnownExpiries leaves out expiries that are in the log already. During a
+// rolling update, two servers look for expired machines, and each of them finds
+// the same ones. The lock makes the second one wait and see the first one's
+// event.
+func (h *Headscale) withoutKnownExpiries(tx *gorm.DB, events []*MachineEvent) ([]*MachineEvent, error) {
+	expired := v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED
+	if !slices.ContainsFunc(events, func(e *MachineEvent) bool { return e.eventType() == expired }) {
+		return events, nil
+	}
+
+	if h.dbType == Postgres {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&MachineEventLog{}, machineEventLogRow).Error; err != nil {
+			return nil, err
+		}
+	}
+
+	var unknown []*MachineEvent
+
+	for _, event := range events {
+		if event.eventType() == expired {
+			known, err := machineHasEnded(tx, event.MachineID)
+			if err != nil {
+				return nil, err
+			}
+
+			if known {
+				continue
+			}
+		}
+
+		unknown = append(unknown, event)
+	}
+
+	return unknown, nil
+}
+
+// machineHasEnded says if the log has an expiry or a logout of the machine, and
+// no authorization after it.
+func machineHasEnded(tx *gorm.DB, machineID uint64) (bool, error) {
+	ends := []int32{
+		int32(v1.MachineEventType_MACHINE_EVENT_TYPE_LOGGED_OUT),
+		int32(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED),
+		int32(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST),
+	}
+
+	var last []MachineEvent
+
+	err := tx.Select("id", "type").
+		Where("machine_id = ? AND type IN ?", machineID, append([]int32{
+			int32(v1.MachineEventType_MACHINE_EVENT_TYPE_REGISTERED),
+			int32(v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED),
+		}, ends...)).
+		Order("id DESC").Limit(1).Find(&last).Error
+
+	return len(last) > 0 && slices.Contains(ends, last[0].Type), err
 }
 
 // complete adds what the machine itself doesn't have.
@@ -671,22 +755,35 @@ func (h *Headscale) maintainMachineEvents() {
 // recordMissingMachineEvents tells the subscribers how many events could not be
 // stored, as soon as storing works again.
 func (h *Headscale) recordMissingMachineEvents() {
-	missing := h.machineEvents.missing.Swap(0)
-	if missing == 0 {
-		return
-	}
+	inMemory := h.machineEvents.missing.Swap(0)
+	missing := inMemory
 
 	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var gaps []MachineEventGap
+		if err := tx.Clauses(clause.Returning{}).Where("id > 0").Delete(&gaps).Error; err != nil {
+			return err
+		}
+
+		for i := range gaps {
+			missing += gaps[i].Missing
+		}
+
+		if missing == 0 {
+			return nil
+		}
+
 		return h.appendMachineEvents(tx, []*MachineEvent{missingEvent(missing)})
 	})
 	if err != nil {
-		h.machineEvents.missing.Add(missing)
+		h.machineEvents.missing.Add(inMemory)
 		log.Error().Err(err).Uint64("missing", missing).Msg("Machine events still can't be stored")
 
 		return
 	}
 
-	h.machineEvents.notify()
+	if missing > 0 {
+		h.machineEvents.notify()
+	}
 }
 
 // recordOverlookedExpiries adds the event of machines whose expiry the expiry
@@ -707,18 +804,13 @@ func (h *Headscale) recordOverlookedExpiries(now time.Time) error {
 		}
 
 		for i := range machines {
-			var known int64
-			if err := tx.Model(&MachineEvent{}).
-				Where("machine_id = ? AND created_at >= ? AND type IN ?",
-					machines[i].ID, machines[i].Expiry.UTC().Add(-time.Second), []int32{
-						int32(v1.MachineEventType_MACHINE_EVENT_TYPE_LOGGED_OUT),
-						int32(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED),
-						int32(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST),
-					}).Count(&known).Error; err != nil {
+			// Only to leave the lock alone. It is checked again with the lock.
+			known, err := machineHasEnded(tx, machines[i].ID)
+			if err != nil {
 				return err
 			}
 
-			if known == 0 {
+			if !known {
 				events = append(events,
 					newMachineEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED, &machines[i]))
 			}
