@@ -563,7 +563,7 @@ func (h *Headscale) validateMachineForOIDCCallback(
 			Str("machine", machine.Hostname).
 			Msg("machine already registered, reauthenticating")
 
-		err := h.RefreshMachine(machine, expiry)
+		err := h.RefreshMachine(machine, expiry, RegisterMethodOIDC)
 		if err != nil {
 			log.Error().
 				Caller().

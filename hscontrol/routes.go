@@ -111,9 +111,7 @@ func (h *Headscale) DisableRoute(id uint64) error {
 	// be enabled at the same time, as per
 	// https://github.com/juanfont/headscale/issues/804#issuecomment-1399314002
 	if !route.isExitRoute() {
-		route.Enabled = false
-		route.IsPrimary = false
-		err = h.db.Save(route).Error
+		err = h.disableRoute(route)
 		if err != nil {
 			return err
 		}
@@ -128,9 +126,7 @@ func (h *Headscale) DisableRoute(id uint64) error {
 
 	for i := range routes {
 		if routes[i].isExitRoute() {
-			routes[i].Enabled = false
-			routes[i].IsPrimary = false
-			err = h.db.Save(&routes[i]).Error
+			err = h.disableRoute(&routes[i])
 			if err != nil {
 				return err
 			}
@@ -138,6 +134,18 @@ func (h *Headscale) DisableRoute(id uint64) error {
 	}
 
 	return h.handlePrimarySubnetFailover()
+}
+
+func (h *Headscale) disableRoute(route *Route) error {
+	wasEnabled := route.Enabled
+	route.Enabled = false
+	route.IsPrimary = false
+
+	if !wasEnabled {
+		return h.db.Save(route).Error
+	}
+
+	return h.saveRoute(route, &route.Machine, v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_DISABLED)
 }
 
 func (h *Headscale) DeleteRoute(id uint64) error {
@@ -150,7 +158,7 @@ func (h *Headscale) DeleteRoute(id uint64) error {
 	// be enabled at the same time, as per
 	// https://github.com/juanfont/headscale/issues/804#issuecomment-1399314002
 	if !route.isExitRoute() {
-		if err := h.db.Unscoped().Delete(&route).Error; err != nil {
+		if err := h.deleteRoutes(*route); err != nil {
 			return err
 		}
 
@@ -169,7 +177,7 @@ func (h *Headscale) DeleteRoute(id uint64) error {
 		}
 	}
 
-	if err := h.db.Unscoped().Delete(&routesToDelete).Error; err != nil {
+	if err := h.deleteRoutes(routesToDelete...); err != nil {
 		return err
 	}
 
@@ -268,7 +276,11 @@ func (h *Headscale) processMachineRoutes(machine *Machine) error {
 		if _, ok := advertisedRoutes[netip.Prefix(route.Prefix)]; ok {
 			if !route.Advertised {
 				currentRoutes[pos].Advertised = true
-				err := h.db.Save(&currentRoutes[pos]).Error
+				err := h.saveRoute(
+					&currentRoutes[pos],
+					machine,
+					v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_ADVERTISED,
+				)
 				if err != nil {
 					return err
 				}
@@ -277,7 +289,11 @@ func (h *Headscale) processMachineRoutes(machine *Machine) error {
 		} else if route.Advertised {
 			currentRoutes[pos].Advertised = false
 			currentRoutes[pos].Enabled = false
-			err := h.db.Save(&currentRoutes[pos]).Error
+			err := h.saveRoute(
+				&currentRoutes[pos],
+				machine,
+				v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_WITHDRAWN,
+			)
 			if err != nil {
 				return err
 			}
@@ -292,7 +308,7 @@ func (h *Headscale) processMachineRoutes(machine *Machine) error {
 				Advertised: true,
 				Enabled:    false,
 			}
-			err := h.db.Create(&route).Error
+			err := h.saveRoute(&route, machine, v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_ADVERTISED)
 			if err != nil {
 				return err
 			}

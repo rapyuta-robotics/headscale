@@ -46,6 +46,7 @@ const (
 	HeadscaleService_ListApiKeys_FullMethodName        = "/headscale.v1.HeadscaleService/ListApiKeys"
 	HeadscaleService_GetPolicy_FullMethodName          = "/headscale.v1.HeadscaleService/GetPolicy"
 	HeadscaleService_SetPolicy_FullMethodName          = "/headscale.v1.HeadscaleService/SetPolicy"
+	HeadscaleService_WatchMachineEvents_FullMethodName = "/headscale.v1.HeadscaleService/WatchMachineEvents"
 )
 
 // HeadscaleServiceClient is the client API for HeadscaleService service.
@@ -85,6 +86,10 @@ type HeadscaleServiceClient interface {
 	// --- Policy start ---
 	GetPolicy(ctx context.Context, in *GetPolicyRequest, opts ...grpc.CallOption) (*GetPolicyResponse, error)
 	SetPolicy(ctx context.Context, in *SetPolicyRequest, opts ...grpc.CallOption) (*SetPolicyResponse, error)
+	// --- Machine events start ---
+	// Sends what happened to the machines since after_sequence, and then every
+	// new event at once. gRPC only.
+	WatchMachineEvents(ctx context.Context, in *WatchMachineEventsRequest, opts ...grpc.CallOption) (HeadscaleService_WatchMachineEventsClient, error)
 }
 
 type headscaleServiceClient struct {
@@ -338,6 +343,38 @@ func (c *headscaleServiceClient) SetPolicy(ctx context.Context, in *SetPolicyReq
 	return out, nil
 }
 
+func (c *headscaleServiceClient) WatchMachineEvents(ctx context.Context, in *WatchMachineEventsRequest, opts ...grpc.CallOption) (HeadscaleService_WatchMachineEventsClient, error) {
+	stream, err := c.cc.NewStream(ctx, &HeadscaleService_ServiceDesc.Streams[0], HeadscaleService_WatchMachineEvents_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &headscaleServiceWatchMachineEventsClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+type HeadscaleService_WatchMachineEventsClient interface {
+	Recv() (*WatchMachineEventsResponse, error)
+	grpc.ClientStream
+}
+
+type headscaleServiceWatchMachineEventsClient struct {
+	grpc.ClientStream
+}
+
+func (x *headscaleServiceWatchMachineEventsClient) Recv() (*WatchMachineEventsResponse, error) {
+	m := new(WatchMachineEventsResponse)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 // HeadscaleServiceServer is the server API for HeadscaleService service.
 // All implementations must embed UnimplementedHeadscaleServiceServer
 // for forward compatibility
@@ -375,6 +412,10 @@ type HeadscaleServiceServer interface {
 	// --- Policy start ---
 	GetPolicy(context.Context, *GetPolicyRequest) (*GetPolicyResponse, error)
 	SetPolicy(context.Context, *SetPolicyRequest) (*SetPolicyResponse, error)
+	// --- Machine events start ---
+	// Sends what happened to the machines since after_sequence, and then every
+	// new event at once. gRPC only.
+	WatchMachineEvents(*WatchMachineEventsRequest, HeadscaleService_WatchMachineEventsServer) error
 	mustEmbedUnimplementedHeadscaleServiceServer()
 }
 
@@ -462,6 +503,9 @@ func (UnimplementedHeadscaleServiceServer) GetPolicy(context.Context, *GetPolicy
 }
 func (UnimplementedHeadscaleServiceServer) SetPolicy(context.Context, *SetPolicyRequest) (*SetPolicyResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SetPolicy not implemented")
+}
+func (UnimplementedHeadscaleServiceServer) WatchMachineEvents(*WatchMachineEventsRequest, HeadscaleService_WatchMachineEventsServer) error {
+	return status.Errorf(codes.Unimplemented, "method WatchMachineEvents not implemented")
 }
 func (UnimplementedHeadscaleServiceServer) mustEmbedUnimplementedHeadscaleServiceServer() {}
 
@@ -962,6 +1006,27 @@ func _HeadscaleService_SetPolicy_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _HeadscaleService_WatchMachineEvents_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(WatchMachineEventsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(HeadscaleServiceServer).WatchMachineEvents(m, &headscaleServiceWatchMachineEventsServer{stream})
+}
+
+type HeadscaleService_WatchMachineEventsServer interface {
+	Send(*WatchMachineEventsResponse) error
+	grpc.ServerStream
+}
+
+type headscaleServiceWatchMachineEventsServer struct {
+	grpc.ServerStream
+}
+
+func (x *headscaleServiceWatchMachineEventsServer) Send(m *WatchMachineEventsResponse) error {
+	return x.ServerStream.SendMsg(m)
+}
+
 // HeadscaleService_ServiceDesc is the grpc.ServiceDesc for HeadscaleService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1078,6 +1143,12 @@ var HeadscaleService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _HeadscaleService_SetPolicy_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "WatchMachineEvents",
+			Handler:       _HeadscaleService_WatchMachineEvents_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "headscale/v1/headscale.proto",
 }

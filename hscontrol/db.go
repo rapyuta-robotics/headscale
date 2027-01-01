@@ -230,6 +230,13 @@ func (h *Headscale) initDB() error {
 		return err
 	}
 
+	if h.cfg.MachineEvents.Enabled {
+		err = h.initMachineEvents()
+		if err != nil {
+			return err
+		}
+	}
+
 	err = h.setValue("db_version", dbVersion)
 
 	return err

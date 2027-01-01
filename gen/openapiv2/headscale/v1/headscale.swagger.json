@@ -1227,6 +1227,149 @@
         }
       }
     },
+    "v1MachineEvent": {
+      "type": "object",
+      "properties": {
+        "sequence": {
+          "type": "string",
+          "format": "uint64",
+          "description": "One higher than the event before, in the order of the commits."
+        },
+        "time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "$ref": "#/definitions/v1MachineEventType"
+        },
+        "machineId": {
+          "type": "string",
+          "format": "uint64"
+        },
+        "machineCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "hostname": {
+          "type": "string"
+        },
+        "givenName": {
+          "type": "string"
+        },
+        "user": {
+          "type": "string"
+        },
+        "previousUser": {
+          "type": "string",
+          "description": "Only for MOVED."
+        },
+        "ipAddresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expired": {
+          "type": "boolean",
+          "description": "Only for EPHEMERAL_REMOVED and DELETED: the machine had already expired or\nlogged out."
+        },
+        "expiry": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "registerMethod": {
+          "type": "string",
+          "description": "How the machine was authorized: \"authkey\", \"cli\" or \"oidc\"."
+        },
+        "forcedTags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "authKey": {
+          "$ref": "#/definitions/v1MachineEventKey"
+        },
+        "route": {
+          "type": "string",
+          "description": "Only for the events of a route."
+        },
+        "routeEnabled": {
+          "type": "boolean"
+        },
+        "missing": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Only for EVENTS_MISSING."
+        }
+      },
+      "description": "MachineEvent is the state of a machine right after something happened to it.\nIt never has a key, only the ID of the pre-auth key."
+    },
+    "v1MachineEventKey": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uint64"
+        },
+        "reusable": {
+          "type": "boolean"
+        },
+        "ephemeral": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "machines": {
+          "type": "integer",
+          "format": "int64",
+          "description": "How many machines there are with this key, including this one."
+        }
+      },
+      "description": "MachineEventKey describes the pre-auth key that let the machine in."
+    },
+    "v1MachineEventPosition": {
+      "type": "object",
+      "properties": {
+        "newestSequence": {
+          "type": "string",
+          "format": "uint64"
+        },
+        "removedSequence": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Events up to this sequence were cleaned up. If it is higher than the last\nsequence that the client has, the client missed events."
+        },
+        "logId": {
+          "type": "string",
+          "description": "Changes when the log is made anew. log_id and sequence together identify\nan event."
+        }
+      }
+    },
+    "v1MachineEventType": {
+      "type": "string",
+      "enum": [
+        "MACHINE_EVENT_TYPE_UNSPECIFIED",
+        "MACHINE_EVENT_TYPE_REGISTERED",
+        "MACHINE_EVENT_TYPE_REAUTHORIZED",
+        "MACHINE_EVENT_TYPE_LOGGED_OUT",
+        "MACHINE_EVENT_TYPE_EXPIRED",
+        "MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST",
+        "MACHINE_EVENT_TYPE_DELETED",
+        "MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED",
+        "MACHINE_EVENT_TYPE_MOVED",
+        "MACHINE_EVENT_TYPE_ROUTE_ADVERTISED",
+        "MACHINE_EVENT_TYPE_ROUTE_WITHDRAWN",
+        "MACHINE_EVENT_TYPE_ROUTE_ENABLED",
+        "MACHINE_EVENT_TYPE_ROUTE_DISABLED",
+        "MACHINE_EVENT_TYPE_ROUTE_DELETED",
+        "MACHINE_EVENT_TYPE_EVENTS_MISSING"
+      ],
+      "default": "MACHINE_EVENT_TYPE_UNSPECIFIED",
+      "description": " - MACHINE_EVENT_TYPE_REGISTERED: A new machine was registered.\n - MACHINE_EVENT_TYPE_REAUTHORIZED: A known machine was authorized again.\n - MACHINE_EVENT_TYPE_LOGGED_OUT: The client logged out.\n - MACHINE_EVENT_TYPE_EXPIRED: The expiry time of the machine has passed.\n - MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST: The machine was expired through the API or the command line.\n - MACHINE_EVENT_TYPE_DELETED: The machine was deleted through the API or the command line.\n - MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED: An ephemeral machine was removed after its logout or after it had been\ninactive for too long.\n - MACHINE_EVENT_TYPE_MOVED: The machine was moved to another user.\n - MACHINE_EVENT_TYPE_EVENTS_MISSING: Something happened before this that is not in the log. missing says how\nmany events could not be stored. It is 0 if nobody knows, because a server\nwithout the log was running in the meantime."
+    },
     "v1MoveMachineResponse": {
       "type": "object",
       "properties": {
@@ -1392,6 +1535,18 @@
           "format": "date-time"
         }
       }
+    },
+    "v1WatchMachineEventsResponse": {
+      "type": "object",
+      "properties": {
+        "position": {
+          "$ref": "#/definitions/v1MachineEventPosition"
+        },
+        "event": {
+          "$ref": "#/definitions/v1MachineEvent"
+        }
+      },
+      "description": "WatchMachineEventsResponse has either an event or a position. The position\ncomes first, and then again and again as a sign of life."
     }
   }
 }

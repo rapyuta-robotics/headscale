@@ -324,3 +324,12 @@ logtail:
 # default static port 41641. This option is intended as a workaround for some buggy
 # firewall devices. See https://tailscale.com/kb/1181/firewalls/ for more information.
 randomize_client_port: false
+
+# A log of what happens to machines: registered, expired, removed, routes changed.
+# API clients can follow it with the gRPC call WatchMachineEvents.
+machine_events:
+  enabled: false
+  # How long events are kept.
+  retention: 720h
+  # How many clients can follow at the same time.
+  max_subscribers: 4

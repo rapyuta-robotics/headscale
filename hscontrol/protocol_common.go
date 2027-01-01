@@ -13,6 +13,8 @@ import (
 	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+
+	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
 )
 
 const (
@@ -398,7 +400,7 @@ func (h *Headscale) handleAuthKeyCommon(
 
 		machine.NodeKey = nodeKey
 		machine.AuthKeyID = uint(pak.ID)
-		err := h.RefreshMachine(machine, registerRequest.Expiry)
+		err := h.RefreshMachine(machine, registerRequest.Expiry, RegisterMethodAuthKey)
 		if err != nil {
 			log.Error().
 				Caller().
@@ -601,7 +603,7 @@ func (h *Headscale) handleMachineLogOutCommon(
 		Str("machine", machine.Hostname).
 		Msg("Client requested logout")
 
-	err := h.ExpireMachine(&machine)
+	err := h.expireMachine(&machine, v1.MachineEventType_MACHINE_EVENT_TYPE_LOGGED_OUT)
 	if err != nil {
 		log.Error().
 			Caller().

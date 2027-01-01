@@ -10,6 +10,7 @@ import "headscale/v1/machine.proto";
 import "headscale/v1/routes.proto";
 import "headscale/v1/apikey.proto";
 import "headscale/v1/policy.proto";
+import "headscale/v1/machineevent.proto";
 // import "headscale/v1/device.proto";
 
 service HeadscaleService {
@@ -193,6 +194,13 @@ service HeadscaleService {
         };
     }
     // --- Policy end ---
+
+    // --- Machine events start ---
+    // Sends what happened to the machines since after_sequence, and then every
+    // new event at once. gRPC only.
+    rpc WatchMachineEvents(WatchMachineEventsRequest) returns(stream WatchMachineEventsResponse) {}
+    // --- Machine events end ---
+
     // --- ApiKeys end ---
 
     // Implement Tailscale API
