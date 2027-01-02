@@ -87,8 +87,8 @@ type HeadscaleServiceClient interface {
 	GetPolicy(ctx context.Context, in *GetPolicyRequest, opts ...grpc.CallOption) (*GetPolicyResponse, error)
 	SetPolicy(ctx context.Context, in *SetPolicyRequest, opts ...grpc.CallOption) (*SetPolicyResponse, error)
 	// --- Machine events start ---
-	// Sends what happened to the machines since after_sequence, and then every
-	// new event at once. gRPC only.
+	// Sends what happens to the machines, each event once and to one client at a
+	// time. gRPC only.
 	WatchMachineEvents(ctx context.Context, in *WatchMachineEventsRequest, opts ...grpc.CallOption) (HeadscaleService_WatchMachineEventsClient, error)
 }
 
@@ -413,8 +413,8 @@ type HeadscaleServiceServer interface {
 	GetPolicy(context.Context, *GetPolicyRequest) (*GetPolicyResponse, error)
 	SetPolicy(context.Context, *SetPolicyRequest) (*SetPolicyResponse, error)
 	// --- Machine events start ---
-	// Sends what happened to the machines since after_sequence, and then every
-	// new event at once. gRPC only.
+	// Sends what happens to the machines, each event once and to one client at a
+	// time. gRPC only.
 	WatchMachineEvents(*WatchMachineEventsRequest, HeadscaleService_WatchMachineEventsServer) error
 	mustEmbedUnimplementedHeadscaleServiceServer()
 }

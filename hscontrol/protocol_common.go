@@ -402,7 +402,9 @@ func (h *Headscale) handleAuthKeyCommon(
 
 		machine.NodeKey = nodeKey
 		machine.AuthKeyID = uint(pak.ID)
-		err := h.refreshMachine(machine, registerRequest.Expiry, RegisterMethodAuthKey, client)
+		err := h.refreshMachine(machine, registerRequest.Expiry, authorizedBy{
+			method: RegisterMethodAuthKey, user: machine.User.Name, key: pak, client: client,
+		})
 		if err != nil {
 			log.Error().
 				Caller().
@@ -461,7 +463,7 @@ func (h *Headscale) handleAuthKeyCommon(
 
 		machine, err = h.registerMachine(
 			machineToRegister,
-			client,
+			authorizedBy{method: RegisterMethodAuthKey, user: pak.User.Name, key: pak, client: client},
 		)
 		if err != nil {
 			log.Error().

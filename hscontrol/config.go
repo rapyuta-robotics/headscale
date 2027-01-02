@@ -96,13 +96,9 @@ type Config struct {
 	MachineEvents MachineEventsConfig
 }
 
-// MachineEventsConfig switches the log of machine events on.
+// MachineEventsConfig switches machine events on.
 type MachineEventsConfig struct {
 	Enabled bool
-	// Retention is how long events are kept.
-	Retention time.Duration
-	// MaxSubscribers limits how many clients can watch at the same time.
-	MaxSubscribers int
 	// TrustedProxies may name the address of a client with X-Real-IP. If it is
 	// empty, events have no address.
 	TrustedProxies []netip.Prefix
@@ -190,8 +186,6 @@ func LoadConfig(path string, isFile bool) error {
 	viper.SetDefault("policy.mode", "file")
 
 	viper.SetDefault("machine_events.enabled", false)
-	viper.SetDefault("machine_events.retention", "168h")
-	viper.SetDefault("machine_events.max_subscribers", 4)
 
 	viper.SetDefault("tls_letsencrypt_cache_dir", "/var/www/.cache")
 	viper.SetDefault("tls_letsencrypt_challenge_type", http01ChallengeType)
@@ -668,8 +662,6 @@ func GetHeadscaleConfig() (*Config, error) {
 
 		MachineEvents: MachineEventsConfig{
 			Enabled:        viper.GetBool("machine_events.enabled"),
-			Retention:      viper.GetDuration("machine_events.retention"),
-			MaxSubscribers: viper.GetInt("machine_events.max_subscribers"),
 			TrustedProxies: trustedProxies,
 		},
 

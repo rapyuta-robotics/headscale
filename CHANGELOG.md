@@ -9,7 +9,7 @@
 
 ## Unreleased (-rr)
 ### Added
-- Log of machine events and the gRPC stream `WatchMachineEvents` (off by default, `machine_events.enabled`)
+- Events of machines with the gRPC stream `WatchMachineEvents` (off by default, `machine_events.enabled`)
 - Machine events have the address that the machine connected from (off by default, `machine_events.trusted_proxies`)
 ### Changed
 - Authenticate streaming calls like unary calls. gRPC reflection now needs the API key, too

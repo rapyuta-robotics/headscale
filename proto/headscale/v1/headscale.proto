@@ -196,8 +196,8 @@ service HeadscaleService {
     // --- Policy end ---
 
     // --- Machine events start ---
-    // Sends what happened to the machines since after_sequence, and then every
-    // new event at once. gRPC only.
+    // Sends what happens to the machines, each event once and to one client at a
+    // time. gRPC only.
     rpc WatchMachineEvents(WatchMachineEventsRequest) returns(stream WatchMachineEventsResponse) {}
     // --- Machine events end ---
 

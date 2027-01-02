@@ -54,7 +54,7 @@ func (rs Routes) toPrefixes() []netip.Prefix {
 
 func (h *Headscale) GetRoutes() ([]Route, error) {
 	var routes []Route
-	err := h.db.Preload("Machine").Find(&routes).Error
+	err := h.db.Preload("Machine.User").Find(&routes).Error
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,7 @@ func (h *Headscale) GetRoutes() ([]Route, error) {
 func (h *Headscale) GetMachineRoutes(m *Machine) ([]Route, error) {
 	var routes []Route
 	err := h.db.
-		Preload("Machine").
+		Preload("Machine.User").
 		Where("machine_id = ?", m.ID).
 		Find(&routes).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -77,7 +77,7 @@ func (h *Headscale) GetMachineRoutes(m *Machine) ([]Route, error) {
 
 func (h *Headscale) GetRoute(id uint64) (*Route, error) {
 	var route Route
-	err := h.db.Preload("Machine").First(&route, id).Error
+	err := h.db.Preload("Machine.User").First(&route, id).Error
 	if err != nil {
 		return nil, err
 	}

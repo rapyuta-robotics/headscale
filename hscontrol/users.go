@@ -184,10 +184,9 @@ func (h *Headscale) SetMachineUser(machine *Machine, username string) error {
 	previous := machine.User.Name
 
 	machine.User = *user
-	if err := h.saveMachine(machine, func() *MachineEvent {
+	if err := h.saveMachine(machine, func() *v1.MachineEvent {
 		event := newMachineEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_MOVED, machine)
 		event.PreviousUser = previous
-		event.UserID, event.UserName = user.ID, user.Name
 
 		return event
 	}); err != nil {

@@ -433,18 +433,21 @@ func (h *Headscale) expireMachine(
 	why v1.MachineEventType,
 	client clientAddress,
 ) error {
-	// An expiry that has passed stays as it is, so that everyone who notices it
-	// reports the same one.
+	// An expiry that has passed stays as it is. noticeExpiry reports it.
+	save := func() error { return h.db.Save(machine).Error }
 	if why != v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED {
 		now := time.Now()
 		machine.Expiry = &now
+		save = func() error {
+			return h.saveMachine(machine, func() *v1.MachineEvent {
+				return client.addTo(newMachineEvent(why, machine))
+			})
+		}
 	}
 
 	h.setLastStateChangeToNow(machine.User)
 
-	if err := h.saveMachine(machine, func() *MachineEvent {
-		return newMachineEvent(why, machine).from(client)
-	}); err != nil {
+	if err := save(); err != nil {
 		return fmt.Errorf("failed to expire machine in the database: %w", err)
 	}
 
@@ -493,27 +496,23 @@ func (h *Headscale) RefreshMachine(
 	expiry time.Time,
 	registerMethod string,
 ) error {
-	return h.refreshMachine(machine, expiry, registerMethod, clientAddress{})
+	return h.refreshMachine(machine, expiry, authorizedBy{method: registerMethod, user: machine.User.Name})
 }
 
 func (h *Headscale) refreshMachine(
 	machine *Machine,
 	expiry time.Time,
-	registerMethod string,
-	client clientAddress,
+	by authorizedBy,
 ) error {
 	now := time.Now()
-	key := machine.AuthKeyID
 
 	machine.LastSuccessfulUpdate = &now
 	machine.Expiry = &expiry
 
 	h.setLastStateChangeToNow(machine.User)
 
-	if err := h.saveMachine(machine, func() *MachineEvent {
-		return newAuthorizedEvent(
-			v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, machine, registerMethod, key,
-		).from(client)
+	if err := h.saveMachine(machine, func() *v1.MachineEvent {
+		return newAuthorizedEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, machine, by)
 	}); err != nil {
 		return fmt.Errorf(
 			"failed to refresh machine (update expiration) in the database: %w",
@@ -937,8 +936,9 @@ func (h *Headscale) RegisterMachineFromAuthCallback(
 				registrationMachine.Expiry = machineExpiry
 			}
 
-			machine, err := h.RegisterMachine(
+			machine, err := h.registerMachine(
 				registrationMachine,
+				authorizedBy{method: registrationMethod, user: user.Name},
 			)
 
 			if err == nil {
@@ -957,10 +957,10 @@ func (h *Headscale) RegisterMachineFromAuthCallback(
 // RegisterMachine is executed from the CLI to register a new Machine using its MachineKey.
 func (h *Headscale) RegisterMachine(machine Machine,
 ) (*Machine, error) {
-	return h.registerMachine(machine, clientAddress{})
+	return h.registerMachine(machine, authorizedBy{method: machine.RegisterMethod, user: machine.User.Name})
 }
 
-func (h *Headscale) registerMachine(machine Machine, client clientAddress) (*Machine, error) {
+func (h *Headscale) registerMachine(machine Machine, by authorizedBy) (*Machine, error) {
 	log.Debug().
 		Str("machine", machine.Hostname).
 		Str("machine_key", machine.MachineKey).
@@ -968,16 +968,12 @@ func (h *Headscale) registerMachine(machine Machine, client clientAddress) (*Mac
 		Str("user", machine.User.Name).
 		Msg("Registering machine")
 
-	key := machine.AuthKeyID
-
 	// If the machine exists and we had already IPs for it, we just save it
 	// so we store the machine.Expire and machine.Nodekey that has been set when
 	// adding it to the registrationCache
 	if len(machine.IPAddresses) > 0 {
-		if err := h.saveMachine(&machine, func() *MachineEvent {
-			return newAuthorizedEvent(
-				v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, &machine, machine.RegisterMethod, key,
-			).from(client)
+		if err := h.saveMachine(&machine, func() *v1.MachineEvent {
+			return newAuthorizedEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, &machine, by)
 		}); err != nil {
 			return nil, fmt.Errorf("failed register existing machine in the database: %w", err)
 		}
@@ -1013,10 +1009,8 @@ func (h *Headscale) registerMachine(machine Machine, client clientAddress) (*Mac
 
 	machine.IPAddresses = ips
 
-	if err := h.saveMachine(&machine, func() *MachineEvent {
-		return newAuthorizedEvent(
-			v1.MachineEventType_MACHINE_EVENT_TYPE_REGISTERED, &machine, machine.RegisterMethod, key,
-		).from(client)
+	if err := h.saveMachine(&machine, func() *v1.MachineEvent {
+		return newAuthorizedEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_REGISTERED, &machine, by)
 	}); err != nil {
 		return nil, fmt.Errorf("failed register(save) machine in the database: %w", err)
 	}
@@ -1137,7 +1131,7 @@ func (h *Headscale) enableRoutes(machine *Machine, routeStrs ...string) error {
 	// Separate loop so we don't leave things in a half-updated state
 	for _, prefix := range newRoutes {
 		route := Route{}
-		err := h.db.Preload("Machine").
+		err := h.db.Preload("Machine.User").
 			Where("machine_id = ? AND prefix = ?", machine.ID, IPPrefix(prefix)).
 			First(&route).Error
 		if err == nil {

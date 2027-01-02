@@ -325,14 +325,11 @@ logtail:
 # firewall devices. See https://tailscale.com/kb/1181/firewalls/ for more information.
 randomize_client_port: false
 
-# A log of what happens to machines: registered, expired, removed, routes changed.
-# API clients can follow it with the gRPC call WatchMachineEvents.
+# What happens to machines: registered, expired, removed, routes changed. One API
+# client gets it with the gRPC call WatchMachineEvents, each event once. Until then
+# events wait in memory, so they are gone if the server ends. Run only one server.
 machine_events:
   enabled: false
-  # How long events are kept.
-  retention: 168h
-  # How many clients can follow at the same time.
-  max_subscribers: 4
   # Networks of the reverse proxies in front of headscale, for example
   # 192.0.2.0/24. With them, an event has the address that the machine connected
   # from. A proxy in the list has to replace X-Real-IP in every request, and

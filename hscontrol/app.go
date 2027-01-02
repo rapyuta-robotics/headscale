@@ -113,8 +113,8 @@ type Headscale struct {
 	// machine for every rule, so concurrent rebuilds only multiply the cost.
 	aclUpdateMutex sync.Mutex
 
-	// machineEvents is nil unless the log of machine events is switched on.
-	machineEvents *machineEventLog
+	// machineEvents is nil unless machine events are switched on.
+	machineEvents *machineEventList
 
 	shutdownChan       chan struct{}
 	pollNetMapStreamWG sync.WaitGroup
@@ -190,7 +190,7 @@ func NewHeadscale(cfg *Config) (*Headscale, error) {
 	}
 
 	if cfg.MachineEvents.Enabled {
-		app.machineEvents = newMachineEventLog(cfg.MachineEvents)
+		app.machineEvents = newMachineEventList()
 	}
 
 	if cfg.OIDC.Issuer != "" {
@@ -323,6 +323,7 @@ func (h *Headscale) expireExpiredMachinesWorker() {
 		return
 	}
 	usersChanged := make(map[string]User, 0)
+	expiries := make(map[uint64]time.Time)
 	for _, user := range users {
 		machines, err := h.ListMachinesByUser(user.Name)
 		if err != nil {
@@ -335,6 +336,8 @@ func (h *Headscale) expireExpiredMachinesWorker() {
 		}
 
 		for index, machine := range machines {
+			h.machineEvents.noticeExpiry(&machines[index], expiries)
+
 			if machine.isExpired() &&
 				machine.Expiry.After(h.getLastStateChange(user)) {
 				usersChanged[user.Name] = user
@@ -360,6 +363,9 @@ func (h *Headscale) expireExpiredMachinesWorker() {
 	}
 	for _, user := range usersChanged {
 		h.setLastStateChangeToNow(user)
+	}
+	if h.machineEvents != nil {
+		h.machineEvents.expiries = expiries
 	}
 }
 
@@ -620,10 +626,6 @@ func (h *Headscale) Serve() error {
 
 	go h.failoverSubnetRoutes(updateInterval)
 
-	if h.machineEvents != nil {
-		go h.keepMachineEvents()
-	}
-
 	if zl.GlobalLevel() == zl.TraceLevel {
 		zerolog.RespLog = true
 	} else {
@@ -873,6 +875,8 @@ func (h *Headscale) Serve() error {
 					grpcListener.Close()
 				}
 
+				h.machineEvents.end()
+
 				// Close network listeners
 				promHTTPListener.Close()
 				httpListener.Close()
@@ -880,8 +884,6 @@ func (h *Headscale) Serve() error {
 
 				// Stop listening (and unlink the socket if unix type):
 				socketListener.Close()
-
-				h.machineEvents.finish()
 
 				// Close db connections
 				db, err := h.db.DB()
@@ -913,7 +915,7 @@ func (h *Headscale) Serve() error {
 // stopGRPC stops a server gracefully, but doesn't wait forever for a stream
 // whose client has stopped reading.
 func stopGRPC(server *grpc.Server) {
-	timer := time.AfterFunc(HTTPShutdownTimeout, server.Stop)
+	timer := time.AfterFunc(machineEventsStop, server.Stop)
 	defer timer.Stop()
 
 	server.GracefulStop()

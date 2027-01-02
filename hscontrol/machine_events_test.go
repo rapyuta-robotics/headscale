@@ -2,16 +2,19 @@ package hscontrol
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/puzpuzpuz/xsync/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -22,7 +25,6 @@ import (
 	"google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
-	"tailscale.com/tailcfg"
 
 	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
 )
@@ -36,10 +38,9 @@ const (
 	deleted      = v1.MachineEventType_MACHINE_EVENT_TYPE_DELETED
 	removed      = v1.MachineEventType_MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED
 	moved        = v1.MachineEventType_MACHINE_EVENT_TYPE_MOVED
-	missing      = v1.MachineEventType_MACHINE_EVENT_TYPE_EVENTS_MISSING
 )
 
-// eventsApp returns a server with the log of events. It uses the Postgres in
+// eventsApp returns a server with the list of events. It uses the Postgres in
 // HEADSCALE_TEST_POSTGRES, if there is one: "host=... dbname=... user=...".
 // The database has to be empty and is emptied again.
 func eventsApp(t *testing.T, enabled bool) *Headscale {
@@ -48,9 +49,7 @@ func eventsApp(t *testing.T, enabled bool) *Headscale {
 	config := &Config{
 		IPPrefixes:                     []netip.Prefix{netip.MustParsePrefix("10.27.0.0/16")},
 		EphemeralNodeInactivityTimeout: time.Minute,
-		MachineEvents: MachineEventsConfig{
-			Enabled: enabled, Retention: time.Hour, MaxSubscribers: 2,
-		},
+		MachineEvents:                  MachineEventsConfig{Enabled: enabled},
 	}
 	app := &Headscale{cfg: config, dbType: Sqlite, dbString: t.TempDir() + "/test.db"}
 
@@ -61,13 +60,10 @@ func eventsApp(t *testing.T, enabled bool) *Headscale {
 	require.NoError(t, app.initDB())
 
 	if enabled {
-		startLog(t, app)
+		app.machineEvents = newMachineEventList()
 	}
 
 	t.Cleanup(func() {
-		app.machineEvents.close()
-		app.machineEvents.finish()
-
 		if app.dbType == Postgres {
 			assert.NoError(t, app.db.Exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public").Error)
 		}
@@ -80,22 +76,13 @@ func eventsApp(t *testing.T, enabled bool) *Headscale {
 	return app
 }
 
-func startLog(t *testing.T, app *Headscale) {
-	t.Helper()
-
-	app.machineEvents = newMachineEventLog(app.cfg.MachineEvents)
-	go app.keepMachineEvents()
-
-	require.Eventually(t, func() bool { return app.machineEvents.db.Load() != nil }, time.Minute, time.Millisecond)
-}
-
 func join(t *testing.T, app *Headscale, name string, key *PreAuthKey) *Machine {
 	t.Helper()
 
-	machine, err := app.RegisterMachine(Machine{
+	machine, err := app.registerMachine(Machine{
 		MachineKey: "mkey-" + name, NodeKey: "nkey-" + name, Hostname: name, GivenName: name,
 		UserID: key.UserID, RegisterMethod: RegisterMethodAuthKey, AuthKeyID: uint(key.ID),
-	})
+	}, withKey(key))
 	require.NoError(t, err)
 
 	stored, err := app.GetMachineByID(machine.ID)
@@ -104,21 +91,22 @@ func join(t *testing.T, app *Headscale, name string, key *PreAuthKey) *Machine {
 	return stored
 }
 
-func stored(t *testing.T, app *Headscale) []MachineEvent {
-	t.Helper()
-
-	require.Eventually(t, func() bool { return app.machineEvents.open.Load() == 0 }, time.Minute, time.Millisecond)
-
-	var events []MachineEvent
-	require.NoError(t, app.db.Order("id").Find(&events).Error)
-
-	return events
+func withKey(key *PreAuthKey) authorizedBy {
+	return authorizedBy{method: RegisterMethodAuthKey, user: key.User.Name, key: key}
 }
 
-func types(events []MachineEvent) []v1.MachineEventType {
+// waiting returns the events that nobody got yet.
+func waiting(app *Headscale) []*v1.MachineEvent {
+	app.machineEvents.mu.Lock()
+	defer app.machineEvents.mu.Unlock()
+
+	return slices.Clone(app.machineEvents.waiting)
+}
+
+func types(events []*v1.MachineEvent) []v1.MachineEventType {
 	found := make([]v1.MachineEventType, len(events))
-	for i := range events {
-		found[i] = events[i].eventType()
+	for i, event := range events {
+		found[i] = event.GetType()
 	}
 
 	return found
@@ -152,8 +140,9 @@ func TestMachineEventsOfALifetime(t *testing.T) {
 	join(t, app, "other", first)
 	machine := join(t, app, "box", first)
 
+	// GORM puts the first key back when it saves the machine.
 	machine.AuthKeyID = uint(second.ID)
-	require.NoError(t, app.RefreshMachine(machine, time.Time{}, RegisterMethodAuthKey))
+	require.NoError(t, app.refreshMachine(machine, time.Time{}, withKey(second)))
 	require.NoError(t, app.RefreshMachine(machine, time.Time{}, RegisterMethodOIDC))
 	require.NoError(t, app.SetMachineUser(machine, "two"))
 	require.NoError(t, app.ExpireMachine(machine))
@@ -161,12 +150,12 @@ func TestMachineEventsOfALifetime(t *testing.T) {
 	// It is already gone: nothing happens, so there is no event.
 	require.NoError(t, app.DeleteMachine(machine))
 
-	events := stored(t, app)
+	events := waiting(app)
 	require.Equal(t, []v1.MachineEventType{
 		registered, registered, reauthorized, reauthorized, moved, byRequest, deleted,
 	}, types(events))
 
-	box := events[1].toProto()
+	box := events[1]
 	assert.Equal(t, machine.ID, box.GetMachineId())
 	assert.Equal(t, "box", box.GetHostname())
 	assert.Equal(t, "one", box.GetUser())
@@ -177,16 +166,17 @@ func TestMachineEventsOfALifetime(t *testing.T) {
 	assert.True(t, box.GetAuthKey().GetReusable())
 	assert.NotNil(t, box.GetAuthKey().GetCreatedAt())
 
-	assert.Equal(t, second.ID, events[2].AuthKeyID, "the key that was used now")
-	assert.Zero(t, events[3].AuthKeyID, "no key was used")
+	assert.Equal(t, second.ID, events[2].GetAuthKey().GetId(), "the key that was used now")
+	assert.False(t, events[2].GetAuthKey().GetReusable())
+	assert.Nil(t, events[3].GetAuthKey(), "no key was used")
 	assert.Equal(t, RegisterMethodOIDC, events[3].RegisterMethod)
 	assert.Equal(t, "one", events[4].PreviousUser)
-	assert.Equal(t, "two", events[4].UserName)
+	assert.Equal(t, "two", events[4].User)
 	assert.NotNil(t, events[5].Expiry)
 	assert.True(t, events[6].Expired)
 
 	for i := range events {
-		raw, err := protojson.Marshal(events[i].toProto())
+		raw, err := protojson.Marshal(events[i])
 		require.NoError(t, err)
 
 		for _, secret := range []string{first.Key, second.Key, "mkey-", "nkey-"} {
@@ -211,39 +201,79 @@ func TestMachineEventsOfEphemeralMachines(t *testing.T) {
 	require.NoError(t, app.expireMachine(active, loggedOut, clientAddress{}))
 	require.NoError(t, app.HardDeleteMachine(active))
 
-	events := stored(t, app)
+	events := waiting(app)
 	require.Equal(t, []v1.MachineEventType{registered, registered, removed, loggedOut, removed}, types(events))
-	assert.Equal(t, gone.ID, events[2].MachineID)
+	assert.Equal(t, gone.ID, events[2].MachineId)
 	assert.False(t, events[2].Expired)
-	assert.True(t, events[2].AuthKeyEphemeral)
+	assert.True(t, events[2].GetAuthKey().GetEphemeral())
 	assert.True(t, events[4].Expired)
 }
 
+// Only the passing of the time is an expiry, and only if this server was there.
 func TestMachineEventsOfAnExpiry(t *testing.T) {
 	app := eventsApp(t, true)
+	app.lastStateChange = xsync.NewMapOf[time.Time]()
 	user(t, app, "one")
-	machine := join(t, app, "box", preAuthKey(t, app, "one", true, false))
+	key := preAuthKey(t, app, "one", true, false)
 
-	now := time.Now().UTC()
-	past := now.Add(-time.Minute)
-	require.NoError(t, app.db.Model(machine).Update("expiry", past).Error)
+	soon := time.Now().UTC().Add(time.Second).Truncate(time.Microsecond)
+	later := soon.Add(time.Hour)
+	set := func(name string, expiry time.Time) *Machine {
+		machine := join(t, app, name, key)
+		require.NoError(t, app.db.Model(machine).Update("expiry", expiry).Error)
 
-	require.NoError(t, app.recordOverlookedExpiries(context.Background(), now))
-	require.NoError(t, app.recordOverlookedExpiries(context.Background(), now))
-	require.NoError(t, app.expireMachine(machine, expired, clientAddress{}), "another server notices it, too")
-	assert.Equal(t, []v1.MachineEventType{registered, expired}, types(stored(t, app)))
+		return machine
+	}
 
-	// One that the API has expired is known already.
-	require.NoError(t, app.ExpireMachine(machine))
-	require.NoError(t, app.recordOverlookedExpiries(context.Background(), now.Add(time.Minute)))
-	assert.Equal(t, []v1.MachineEventType{registered, expired, byRequest}, types(stored(t, app)))
+	set("before", soon.Add(-time.Minute))
+	set("a", soon)
+	set("b", soon)
+
+	gone, asked, again := set("gone", later), set("asked", later), set("again", soon)
+
+	app.expireExpiredMachinesWorker()
+	require.NoError(t, app.expireMachine(gone, loggedOut, clientAddress{}))
+	require.NoError(t, app.ExpireMachine(asked))
+	require.NoError(t, app.refreshMachine(again, later, withKey(key)))
+
+	start := len(waiting(app))
+
+	time.Sleep(time.Until(soon) + 10*time.Millisecond)
+
+	for range 3 {
+		app.expireExpiredMachinesWorker()
+	}
+
+	events := waiting(app)[start:]
+	require.Equal(t, []v1.MachineEventType{expired, expired}, types(events))
+	assert.ElementsMatch(t, []string{"a", "b"}, []string{events[0].GetHostname(), events[1].GetHostname()})
+	assert.Equal(t, "one", events[0].GetUser())
+	assert.True(t, soon.Equal(events[0].GetTime().AsTime()))
+
+	// It logs in again, and that ends, too.
+	back, err := app.GetMachine("one", "a")
+	require.NoError(t, err)
+
+	soon = time.Now().UTC().Add(time.Second).Truncate(time.Microsecond)
+	require.NoError(t, app.refreshMachine(back, soon, withKey(key)))
+	app.expireExpiredMachinesWorker()
+	time.Sleep(time.Until(soon) + 10*time.Millisecond)
+	app.expireExpiredMachinesWorker()
+	app.expireExpiredMachinesWorker()
+	assert.Equal(t, []v1.MachineEventType{expired, expired, reauthorized, expired}, types(waiting(app)[start:]))
+
+	// After a start, nothing old is reported.
+	app.machineEvents = newMachineEventList()
+	app.expireExpiredMachinesWorker()
+	app.expireExpiredMachinesWorker()
+	assert.Empty(t, waiting(app))
 }
 
 func TestMachineEventsOfRoutes(t *testing.T) {
 	app := eventsApp(t, true)
 	user(t, app, "one")
 	machine := join(t, app, "router", preAuthKey(t, app, "one", true, false))
-	start := len(stored(t, app))
+	start := len(waiting(app))
 
 	advertise := func(prefixes ...string) {
 		machine.HostInfo.RoutableIPs = nil
@@ -270,7 +300,7 @@ func TestMachineEventsOfRoutes(t *testing.T) {
 	advertise("10.0.0.0/24")
 	require.NoError(t, app.DeleteRoute(id))
 
-	events := stored(t, app)[start:]
+	events := waiting(app)[start:]
 	require.Equal(t, []v1.MachineEventType{
 		v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_ADVERTISED,
 		v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_ENABLED,
@@ -283,8 +313,8 @@ func TestMachineEventsOfRoutes(t *testing.T) {
 	for i := range events {
 		assert.Equal(t, "10.0.0.0/24", events[i].Route)
 		assert.Equal(t, i == 1, events[i].RouteEnabled)
-		assert.Equal(t, "one", events[i].UserName)
-		assert.Equal(t, machine.ID, events[i].MachineID)
+		assert.Equal(t, "one", events[i].User)
+		assert.Equal(t, machine.ID, events[i].MachineId)
 	}
 }
 
@@ -295,43 +325,8 @@ func TestMachineEventsAreOff(t *testing.T) {
 	require.NoError(t, app.ExpireMachine(machine))
 	require.NoError(t, app.DeleteMachine(machine))
 
-	assert.False(t, app.db.Migrator().HasTable(&MachineEvent{}))
-
-	err := app.watchMachineEvents(context.Background(), &v1.WatchMachineEventsRequest{}, nil)
+	err := newHeadscaleV1APIServer(app).WatchMachineEvents(nil, nil)
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-}
-
-func TestMachineEventsAreCleanedUp(t *testing.T) {
-	app := eventsApp(t, true)
-	user(t, app, "one")
-	key := preAuthKey(t, app, "one", true, false)
-
-	for i := range 3 {
-		join(t, app, fmt.Sprintf("box-%d", i), key)
-	}
-
-	before := stored(t, app)
-	clean := func(now time.Time) error {
-		_, err := app.cleanUpMachineEvents(context.Background(), now)
-
-		return err
-	}
-	require.NoError(t, clean(time.Now()))
-	assert.Len(t, stored(t, app), 3)
-
-	// A number is never used twice, even if nothing is left.
-	require.NoError(t, clean(time.Now().Add(2*time.Hour)))
-	require.NoError(t, clean(time.Now().Add(2*time.Hour)))
-
-	assert.Empty(t, stored(t, app))
-
-	position, err := app.machineEventPosition(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, before[2].ID, position.GetRemovedSequence())
-	assert.Equal(t, before[2].ID, position.GetNewestSequence())
-
-	join(t, app, "next", key)
-	assert.Equal(t, before[2].ID+1, stored(t, app)[0].ID)
 }
 
 // eventsServer serves app with the login check of the remote API.
@@ -406,325 +401,271 @@ func TestStreamsNeedAnAPIKey(t *testing.T) {
 	require.NoError(t, err)
 	answer, err := stream.Recv()
 	require.NoError(t, err)
-	assert.EqualValues(t, 1, answer.GetPosition().GetNewestSequence())
+	assert.NotEmpty(t, answer.GetStatus().GetProcessId())
+}
+
+// follower is a client with a real connection.
+type follower struct {
+	t      *testing.T
+	stream v1.HeadscaleService_WatchMachineEventsClient
+	cancel context.CancelFunc
+}
+
+func follow(t *testing.T, conn *grpc.ClientConn, ctx context.Context) *follower { //nolint:revive // t first.
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+
+	stream, err := v1.NewHeadscaleServiceClient(conn).WatchMachineEvents(ctx, &v1.WatchMachineEventsRequest{})
+	require.NoError(t, err)
+
+	return &follower{t, stream, cancel}
+}
+
+func (f *follower) next() *v1.WatchMachineEventsResponse {
+	f.t.Helper()
+
+	answer, err := f.stream.Recv()
+	require.NoError(f.t, err)
+
+	return answer
+}
+
+// place waits until the client gets the events.
+func (f *follower) place() *v1.MachineEventStatus {
+	f.t.Helper()
+
+	for {
+		if now := f.next().GetStatus(); now.GetActive() {
+			return now
+		}
+	}
 }
 
 func TestWatchMachineEvents(t *testing.T) {
 	app := eventsApp(t, true)
 	user(t, app, "one")
 	key := preAuthKey(t, app, "one", true, false)
-
-	backlog := make([]*MachineEvent, machineEventsPage+5)
-	for i := range backlog {
-		backlog[i] = &MachineEvent{MachineID: uint64(i + 1)}
-	}
-
-	require.NoError(t, app.appendAndNotify(context.Background(), backlog...))
-
 	conn, ctx := eventsServer(t, app)
-	client := v1.NewHeadscaleServiceClient(conn)
 
-	watch := func(request *v1.WatchMachineEventsRequest) v1.HeadscaleService_WatchMachineEventsClient {
-		stream, err := client.WatchMachineEvents(ctx, request)
-		require.NoError(t, err)
+	// Nobody is connected.
+	join(t, app, "a", key)
+	join(t, app, "b", key)
 
-		return stream
-	}
-	next := func(stream v1.HeadscaleService_WatchMachineEventsClient) *v1.WatchMachineEventsResponse {
-		answer, err := stream.Recv()
-		require.NoError(t, err)
-
-		return answer
-	}
-
-	all, fresh := watch(&v1.WatchMachineEventsRequest{AfterSequence: 3}), watch(&v1.WatchMachineEventsRequest{FromNow: true})
-	newest := uint64(machineEventsPage + 5)
-	assert.Equal(t, newest, next(all).GetPosition().GetNewestSequence())
-	assert.Equal(t, newest, next(fresh).GetPosition().GetNewestSequence())
-
-	for i := uint64(4); i <= newest; i++ {
-		require.Equal(t, i, next(all).GetEvent().GetSequence())
-	}
-
-	_, err := watch(&v1.WatchMachineEventsRequest{}).Recv()
-	assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+	first := follow(t, conn, ctx)
+	began := first.place()
+	assert.Len(t, began.GetProcessId(), 32)
+	assert.Zero(t, began.GetSent())
+	assert.NotNil(t, began.GetOldest())
+	assert.Equal(t, "a", first.next().GetEvent().GetHostname())
+	assert.EqualValues(t, 2, first.next().GetEvent().GetSequence())
 
 	started := time.Now()
-	join(t, app, "box", key)
-
-	for _, stream := range []v1.HeadscaleService_WatchMachineEventsClient{all, fresh} {
-		event := next(stream).GetEvent()
-		assert.Equal(t, registered, event.GetType())
-		assert.Equal(t, "box", event.GetHostname())
-	}
-
+	join(t, app, "c", key)
+	assert.Equal(t, "c", first.next().GetEvent().GetHostname())
 	assert.Less(t, time.Since(started), 5*time.Second)
+
+	// Another one waits until the first is gone. Nothing comes twice.
+	second := follow(t, conn, ctx)
+	assert.False(t, second.next().GetStatus().GetActive())
+	join(t, app, "d", key)
+	assert.Equal(t, "d", first.next().GetEvent().GetHostname())
+	first.cancel()
+
+	after := second.place()
+	assert.Equal(t, began.GetProcessId(), after.GetProcessId())
+	assert.Greater(t, after.GetNumber(), began.GetNumber())
+	assert.EqualValues(t, 4, after.GetSent())
+	assert.Nil(t, after.GetOldest())
+	join(t, app, "e", key)
+	assert.EqualValues(t, 5, second.next().GetEvent().GetSequence())
+
+	// A stop sends the rest.
+	for i := range 50 {
+		join(t, app, fmt.Sprintf("rest-%d", i), key)
+	}
 
 	app.machineEvents.close()
 
-	for _, stream := range []v1.HeadscaleService_WatchMachineEventsClient{all, fresh} {
-		_, err := stream.Recv()
-		assert.Equal(t, codes.Unavailable, status.Code(err))
+	for i := range 50 {
+		assert.Equal(t, fmt.Sprintf("rest-%d", i), second.next().GetEvent().GetHostname())
 	}
 
-	position, err := app.machineEventPosition(ctx)
-	require.NoError(t, err)
-
-	for _, request := range []*v1.WatchMachineEventsRequest{
-		{AfterSequence: position.GetNewestSequence() + 1}, {AfterSequence: 1, LogId: "another"},
-	} {
-		_, err = watch(request).Recv()
-		assert.Equal(t, codes.OutOfRange, status.Code(err))
-	}
-
-	assert.Len(t, position.GetLogId(), 32)
-	answer, err := watch(&v1.WatchMachineEventsRequest{AfterSequence: 1, LogId: position.GetLogId()}).Recv()
-	require.NoError(t, err)
-	assert.Equal(t, position.GetLogId(), answer.GetPosition().GetLogId())
+	assert.True(t, second.next().GetStatus().GetEnded())
+	_, err := second.stream.Recv()
+	assert.ErrorIs(t, err, io.EOF)
 }
 
-// A subscriber that doesn't read must not hold up anything.
-func TestDeadSubscriberBlocksNobody(t *testing.T) {
+func TestStopWithoutAClient(t *testing.T) {
 	app := eventsApp(t, true)
 	user(t, app, "one")
-	key := preAuthKey(t, app, "one", true, false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	stuck := make(chan error, 1)
-
-	go func() {
-		stuck <- app.watchMachineEvents(ctx, &v1.WatchMachineEventsRequest{},
-			func(*v1.WatchMachineEventsResponse) error {
-				<-ctx.Done()
-
-				return ctx.Err()
-			})
-	}()
+	join(t, app, "a", preAuthKey(t, app, "one", true, false))
 
 	started := time.Now()
-	for i := range 20 {
-		join(t, app, fmt.Sprintf("box-%d", i), key)
-	}
 
-	assert.Less(t, time.Since(started), 10*time.Second)
-	cancel()
-	require.Error(t, <-stuck)
+	app.machineEvents.close()
+	app.machineEvents.end()
+	assert.Less(t, time.Since(started), time.Second)
+	assert.Len(t, waiting(app), 1)
 }
 
-// The numbers have to become visible in their order. Otherwise a reader goes past
-// an event that is committed a moment later.
-func TestNoEventIsSkippedWhenManyJoinAtOnce(t *testing.T) {
-	app := eventsApp(t, true)
-	user(t, app, "one")
-	key := preAuthKey(t, app, "one", true, false)
+// What the connection did not take stays at its place.
+func TestBrokenConnectionKeepsTheEvent(t *testing.T) {
+	l := newMachineEventList()
+	event := func(name string) { l.add(func() []*v1.MachineEvent { return []*v1.MachineEvent{{Hostname: name}} }) }
+	event("a")
+	event("b")
+	event("c")
 
-	const workers, each = 8, 25
+	broken := errors.New("broken")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+	var got []string
 
-	seen, last := make(map[uint64]bool), uint64(0)
-	complete := make(chan struct{})
-
-	go func() {
-		_ = app.watchMachineEvents(ctx, &v1.WatchMachineEventsRequest{},
-			func(answer *v1.WatchMachineEventsResponse) error {
-				if event := answer.GetEvent(); event != nil {
-					assert.Equal(t, last+1, event.GetSequence())
-					seen[event.GetMachineId()], last = true, event.GetSequence()
+	collect := func(limit int) func(*v1.WatchMachineEventsResponse) error {
+		return func(answer *v1.WatchMachineEventsResponse) error {
+			if answer.GetEvent() != nil {
+				if len(got) == limit {
+					return broken
 				}
 
-				if len(seen) == workers*each {
-					close(complete)
-
-					return context.Canceled
-				}
-
-				return nil
-			})
-	}()
-
-	var wg sync.WaitGroup
-	for worker := range workers {
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-
-			for i := range each {
-				machine := &Machine{
-					MachineKey: fmt.Sprintf("m-%d-%d", worker, i), Hostname: "box", UserID: key.UserID,
-					GivenName: fmt.Sprintf("box-%d-%d", worker, i), AuthKeyID: uint(key.ID),
-				}
-				assert.NoError(t, app.saveMachine(machine, func() *MachineEvent { return newMachineEvent(registered, machine) }))
-			}
-		}()
-	}
-
-	wg.Wait()
-
-	select {
-	case <-complete:
-	case <-ctx.Done():
-		t.Fatal("events were skipped")
-	}
-
-	assert.Zero(t, app.machineEvents.missing)
-}
-
-// After a while without the log, nobody knows what happened. The log has to say
-// so.
-func TestLogSaysThatItWasNotKept(t *testing.T) {
-	app := eventsApp(t, true)
-	before, err := app.machineEventPosition(context.Background())
-	require.NoError(t, err)
-
-	// A normal restart.
-	require.NoError(t, app.initMachineEvents(app.db))
-	assert.Empty(t, stored(t, app))
-
-	require.NoError(t, app.db.Model(&MachineEventLog{}).Where("id = 1").
-		Update("alive_at", time.Now().UTC().Add(-2*machineEventsSilence)).Error)
-	require.NoError(t, app.initMachineEvents(app.db))
-	require.NoError(t, app.initMachineEvents(app.db))
-
-	events := stored(t, app)
-	require.Equal(t, []v1.MachineEventType{missing}, types(events))
-	assert.Zero(t, events[0].Missing)
-
-	after, err := app.machineEventPosition(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, before.GetLogId(), after.GetLogId())
-}
-
-const (
-	writerEnv  = "HEADSCALE_TEST_WRITER"
-	perProcess = 100
-
-	expiredMachines = 30
-)
-
-// During a rolling update, two servers write to the same log.
-func TestTwoProcessesWriteOneLog(t *testing.T) {
-	if name := os.Getenv(writerEnv); name != "" {
-		writeMachines(t, name)
-
-		return
-	}
-
-	if os.Getenv("HEADSCALE_TEST_POSTGRES") == "" {
-		t.Skip("needs PostgreSQL")
-	}
-
-	app := eventsApp(t, true)
-	user(t, app, "one")
-	preAuthKey(t, app, "one", true, false)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	ready := make(chan struct{})
-
-	var writers sync.WaitGroup
-	for _, name := range []string{"a", "b"} {
-		writers.Add(1)
-
-		go func() {
-			defer writers.Done()
-
-			<-ready
-
-			command := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$") //nolint:gosec // This test itself.
-			command.Env = append(os.Environ(), writerEnv+"="+name)
-			output, err := command.CombinedOutput()
-			assert.NoError(t, err, string(output))
-		}()
-	}
-
-	// These have expired. Each process finds all of them.
-	past := time.Now().UTC().Add(-time.Minute)
-	for i := range expiredMachines {
-		machine := join(t, app, fmt.Sprintf("old-%d", i), &PreAuthKey{ID: 1, UserID: 1})
-		require.NoError(t, app.db.Model(machine).Update("expiry", past).Error)
-	}
-
-	close(ready)
-
-	// Read all the time, so that an event would be skipped if the numbers were
-	// not in the order of the commits.
-	go func() {
-		for ctx.Err() == nil {
-			app.machineEvents.notify()
-			time.Sleep(time.Millisecond)
-		}
-	}()
-
-	const all = 2*perProcess + 2*expiredMachines
-
-	var last uint64
-
-	ends := make(map[uint64]int)
-
-	err := app.watchMachineEvents(ctx, &v1.WatchMachineEventsRequest{},
-		func(answer *v1.WatchMachineEventsResponse) error {
-			if event := answer.GetEvent(); event != nil {
-				assert.Equal(t, last+1, event.GetSequence())
-
-				if event.GetType() == expired {
-					ends[event.GetMachineId()]++
-				}
-
-				if last = event.GetSequence(); last == all {
-					return context.Canceled
-				}
+				got = append(got, answer.GetEvent().GetHostname())
 			}
 
 			return nil
-		})
-	require.ErrorIs(t, err, context.Canceled)
-	writers.Wait()
-	assert.Len(t, stored(t, app), all)
-	assert.Len(t, ends, expiredMachines)
-
-	for _, times := range ends {
-		assert.Equal(t, 1, times)
-	}
-}
-
-func writeMachines(t *testing.T, name string) {
-	t.Helper()
-
-	app := &Headscale{
-		cfg: &Config{MachineEvents: MachineEventsConfig{Enabled: true}}, dbType: Postgres,
-		dbString: os.Getenv("HEADSCALE_TEST_POSTGRES"),
-	}
-	require.NoError(t, app.initDB())
-	startLog(t, app)
-
-	for i := range perProcess {
-		if i%5 == 0 {
-			require.NoError(t, app.recordOverlookedExpiries(context.Background(), time.Now()))
 		}
-
-		id := fmt.Sprintf("%s-%d", name, i)
-		machine := &Machine{MachineKey: id, Hostname: id, GivenName: id, UserID: 1, AuthKeyID: 1}
-		require.NoError(t, app.saveMachine(machine, func() *MachineEvent { return newMachineEvent(registered, machine) }))
 	}
 
-	app.machineEvents.finish()
-	require.Zero(t, app.machineEvents.open.Load())
+	require.ErrorIs(t, l.watch(context.Background(), collect(1)), broken)
+	assert.EqualValues(t, 1, l.status(false, false).GetStatus().GetSent())
+
+	l.close()
+	// The place is free, but a closed list may end the stream before that.
+	for len(got) < 3 {
+		_ = l.watch(context.Background(), collect(9))
+	}
+
+	assert.Equal(t, []string{"a", "b", "c"}, got)
+	assert.Empty(t, l.reader)
+	assert.Zero(t, l.bytes)
 }
 
-func TestRegisterWithAnotherKeyIsReported(t *testing.T) {
+func TestFullListDropsTheOldest(t *testing.T) {
+	l := newMachineEventList()
+	many := func(n int, event func() *v1.MachineEvent) {
+		for range n {
+			l.add(func() []*v1.MachineEvent { return []*v1.MachineEvent{event()} })
+		}
+	}
+
+	many(machineEventsLimit+3, func() *v1.MachineEvent { return new(v1.MachineEvent) })
+	assert.Len(t, l.waiting, machineEventsLimit)
+	assert.EqualValues(t, 4, l.waiting[0].GetSequence(), "the numbers of the lost ones are left out")
+	assert.EqualValues(t, 3, l.status(false, false).GetStatus().GetDropped())
+
+	large := strings.Repeat("x", 1<<20)
+	many(20, func() *v1.MachineEvent { return &v1.MachineEvent{Hostname: large} })
+	assert.LessOrEqual(t, l.bytes, machineEventsBytes)
+	assert.Len(t, l.waiting, 15)
+
+	for len(l.waiting) > 0 {
+		l.pop()
+	}
+
+	assert.Zero(t, l.bytes)
+}
+
+func TestPanicInADescriptionCostsOnlyTheEvent(t *testing.T) {
 	app := eventsApp(t, true)
 	user(t, app, "one")
-	first, second := preAuthKey(t, app, "one", true, false), preAuthKey(t, app, "one", true, false)
 
-	machine := join(t, app, "box", first)
-	machine.AuthKeyID = uint(second.ID)
-	require.NoError(t, app.RefreshMachine(machine, tailcfg.RegisterRequest{}.Expiry, RegisterMethodAuthKey))
+	machine := &Machine{MachineKey: "a", Hostname: "a", GivenName: "a", UserID: 1}
+	require.NoError(t, app.saveMachine(machine, func() *v1.MachineEvent { panic("no") }))
+	assert.NotZero(t, machine.ID)
+	assert.Empty(t, waiting(app))
 
-	events := stored(t, app)
-	assert.Equal(t, second.ID, events[len(events)-1].AuthKeyID)
-	assert.False(t, strings.Contains(events[0].Hostname, first.Key))
+	now := app.machineEvents.status(false, false).GetStatus()
+	assert.EqualValues(t, 1, now.GetDropped())
+
+	app.machineEvents.add(func() []*v1.MachineEvent { return []*v1.MachineEvent{{}} })
+	assert.EqualValues(t, 2, waiting(app)[0].GetSequence())
+}
+
+// enterAll lets machines in at the same moment and returns the times, sorted.
+func enterAll(t *testing.T, app *Headscale, name string, machines int, key *PreAuthKey) []time.Duration {
+	t.Helper()
+
+	times, start := make([]time.Duration, machines), make(chan struct{})
+
+	var group sync.WaitGroup
+	for i := range times {
+		group.Add(1)
+
+		go func() {
+			defer group.Done()
+
+			machine := &Machine{
+				MachineKey: fmt.Sprintf("%s-%d", name, i), GivenName: fmt.Sprintf("%s-%d", name, i),
+				Hostname: name, UserID: key.UserID, AuthKeyID: uint(key.ID),
+			}
+
+			<-start
+
+			begin := time.Now()
+			assert.NoError(t, app.saveMachine(machine, func() *v1.MachineEvent {
+				return newAuthorizedEvent(registered, machine, withKey(key))
+			}))
+			times[i] = time.Since(begin)
+		}()
+	}
+
+	close(start)
+	group.Wait()
+	slices.Sort(times)
+
+	return times
+}
+
+// A client that takes nothing holds nobody up, and no event is lost or comes twice.
+func TestManyMachinesAtOnce(t *testing.T) {
+	const machines = 200
+
+	app := eventsApp(t, true)
+	user(t, app, "one")
+	key := preAuthKey(t, app, "one", true, false)
+
+	stuck, cancel := context.WithCancel(context.Background())
+	ended := make(chan error, 1)
+
+	join(t, app, "first", key)
+
+	go func() {
+		ended <- app.machineEvents.watch(stuck, func(answer *v1.WatchMachineEventsResponse) error {
+			if answer.GetEvent() == nil {
+				return nil
+			}
+
+			<-stuck.Done()
+
+			return stuck.Err()
+		})
+	}()
+
+	require.Eventually(t, func() bool { return len(waiting(app)) == 0 }, time.Minute, time.Millisecond)
+	assert.Less(t, enterAll(t, app, "box", machines, key)[machines-1], 5*time.Second)
+	cancel()
+	require.Error(t, <-ended)
+
+	conn, ctx := eventsServer(t, app)
+	client := follow(t, conn, ctx)
+	client.place()
+
+	seen := make(map[uint64]bool)
+	for i := range machines + 1 {
+		event := client.next().GetEvent()
+		assert.EqualValues(t, i+1, event.GetSequence())
+		seen[event.GetMachineId()] = true
+	}
+
+	assert.Len(t, seen, machines+1)
 }

@@ -1233,7 +1233,7 @@
         "sequence": {
           "type": "string",
           "format": "uint64",
-          "description": "One higher than the event that was stored before. Changes at almost the same\ntime may be stored in another order than they happened."
+          "description": "One higher than the event before, in this process. Changes at almost the same\ntime may come in another order than they happened."
         },
         "time": {
           "type": "string",
@@ -1259,7 +1259,7 @@
         },
         "user": {
           "type": "string",
-          "description": "Empty if it is not known, for example because the user was renamed before the\nevent was stored."
+          "description": "Empty if it is not known."
         },
         "previousUser": {
           "type": "string",
@@ -1299,16 +1299,6 @@
         "routeEnabled": {
           "type": "boolean"
         },
-        "missing": {
-          "type": "string",
-          "format": "uint64",
-          "description": "Only for EVENTS_MISSING."
-        },
-        "missingSince": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Only for EVENTS_MISSING: they happened between this and time. time is when the\nloss was noticed, so the real span can be shorter."
-        },
         "clientAddress": {
           "type": "string",
           "description": "Where the connection came from that registered, authorized or logged out\nthe machine. Empty if there was none, for example on the command line, or\nif it is not known."
@@ -1317,7 +1307,7 @@
           "$ref": "#/definitions/v1MachineEventAddressSource"
         }
       },
-      "description": "MachineEvent is the state of a machine right after something happened to it.\nIt never has a key, only the ID of the pre-auth key. Events are stored in the\nbackground, so that no machine waits for them. The log says if events may be\nmissing, but it doesn't promise to notice every loss."
+      "description": "MachineEvent is the state of a machine right after something happened to it.\nIt never has a key, only the ID of the pre-auth key. Events are only in the\nmemory of the server, so that no machine waits for them."
     },
     "v1MachineEventAddressSource": {
       "type": "string",
@@ -1345,33 +1335,52 @@
         "createdAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Empty if the key was deleted before the event was stored. Then nothing but\nthe ID is known."
-        },
-        "machines": {
-          "type": "integer",
-          "format": "int64",
-          "description": "How many machines there were with this key, including this one. 0: not known.\nIt is not counted any more, because the number could be wrong by the time\nthe event is stored."
+          "description": "Empty if nothing but the ID is known."
         }
       },
       "description": "MachineEventKey describes the pre-auth key that let the machine in."
     },
-    "v1MachineEventPosition": {
+    "v1MachineEventStatus": {
       "type": "object",
       "properties": {
-        "newestSequence": {
+        "processId": {
           "type": "string",
-          "format": "uint64"
+          "description": "Changes with every start. process_id and sequence together identify an event."
         },
-        "removedSequence": {
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "number": {
           "type": "string",
           "format": "uint64",
-          "description": "Events up to this sequence were cleaned up. If it is higher than the last\nsequence that the client has, the client missed events."
+          "description": "Higher in every status of this process."
         },
-        "logId": {
+        "active": {
+          "type": "boolean",
+          "description": "This client gets the events. Otherwise another one does, and this one waits."
+        },
+        "sent": {
           "type": "string",
-          "description": "Changes when the log is made anew. log_id and sequence together identify\nan event."
+          "format": "uint64",
+          "description": "The sequence of the last event that was given to a connection. If a client\nthat was active before has not got that far, the events between are lost."
+        },
+        "dropped": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Events that were lost in the server, since it started. Their sequences are\nleft out."
+        },
+        "oldest": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When the oldest event that is still waiting happened. Empty if there is none."
+        },
+        "ended": {
+          "type": "boolean",
+          "description": "The server is stopping and everything was sent. Nothing comes after this."
         }
-      }
+      },
+      "description": "MachineEventStatus is about the server process that has the events."
     },
     "v1MachineEventType": {
       "type": "string",
@@ -1389,11 +1398,10 @@
         "MACHINE_EVENT_TYPE_ROUTE_WITHDRAWN",
         "MACHINE_EVENT_TYPE_ROUTE_ENABLED",
         "MACHINE_EVENT_TYPE_ROUTE_DISABLED",
-        "MACHINE_EVENT_TYPE_ROUTE_DELETED",
-        "MACHINE_EVENT_TYPE_EVENTS_MISSING"
+        "MACHINE_EVENT_TYPE_ROUTE_DELETED"
       ],
       "default": "MACHINE_EVENT_TYPE_UNSPECIFIED",
-      "description": " - MACHINE_EVENT_TYPE_REGISTERED: A new machine was registered.\n - MACHINE_EVENT_TYPE_REAUTHORIZED: A known machine was authorized again.\n - MACHINE_EVENT_TYPE_LOGGED_OUT: The client logged out.\n - MACHINE_EVENT_TYPE_EXPIRED: The expiry time of the machine has passed.\n - MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST: The machine was expired through the API or the command line.\n - MACHINE_EVENT_TYPE_DELETED: The machine was deleted through the API or the command line.\n - MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED: An ephemeral machine was removed after its logout or after it had been\ninactive for too long.\n - MACHINE_EVENT_TYPE_MOVED: The machine was moved to another user.\n - MACHINE_EVENT_TYPE_EVENTS_MISSING: Something happened before this that is not in the log. missing says how\nmany events could not be stored. It is 0 if nobody knows whether there were\nany: a server ended without storing everything, or nobody kept the log for\na while.\nA server that ended before it reached the log for the first time is not\nnoticed."
+      "description": " - MACHINE_EVENT_TYPE_REGISTERED: A new machine was registered.\n - MACHINE_EVENT_TYPE_REAUTHORIZED: A known machine was authorized again.\n - MACHINE_EVENT_TYPE_LOGGED_OUT: The client logged out.\n - MACHINE_EVENT_TYPE_EXPIRED: The expiry time of the machine has passed.\n - MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST: The machine was expired through the API or the command line.\n - MACHINE_EVENT_TYPE_DELETED: The machine was deleted through the API or the command line.\n - MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED: An ephemeral machine was removed after its logout or after it had been\ninactive for too long.\n - MACHINE_EVENT_TYPE_MOVED: The machine was moved to another user."
     },
     "v1MoveMachineResponse": {
       "type": "object",
@@ -1564,14 +1572,14 @@
     "v1WatchMachineEventsResponse": {
       "type": "object",
       "properties": {
-        "position": {
-          "$ref": "#/definitions/v1MachineEventPosition"
+        "status": {
+          "$ref": "#/definitions/v1MachineEventStatus"
         },
         "event": {
           "$ref": "#/definitions/v1MachineEvent"
         }
       },
-      "description": "WatchMachineEventsResponse has either an event or a position. The position\ncomes first, and then again and again as a sign of life."
+      "description": "WatchMachineEventsResponse has either an event or a status. The status comes\nfirst, again when the client gets its place, and then as a sign of life."
     }
   }
 }

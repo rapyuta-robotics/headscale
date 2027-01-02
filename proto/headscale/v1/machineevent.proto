@@ -28,13 +28,6 @@ enum MachineEventType {
     MACHINE_EVENT_TYPE_ROUTE_ENABLED      = 11;
     MACHINE_EVENT_TYPE_ROUTE_DISABLED     = 12;
     MACHINE_EVENT_TYPE_ROUTE_DELETED      = 13;
-    // Something happened before this that is not in the log. missing says how
-    // many events could not be stored. It is 0 if nobody knows whether there were
-    // any: a server ended without storing everything, or nobody kept the log for
-    // a while.
-    // A server that ended before it reached the log for the first time is not
-    // noticed.
-    MACHINE_EVENT_TYPE_EVENTS_MISSING     = 14;
 }
 
 // How the address of a client is known.
@@ -47,12 +40,11 @@ enum MachineEventAddressSource {
 }
 
 // MachineEvent is the state of a machine right after something happened to it.
-// It never has a key, only the ID of the pre-auth key. Events are stored in the
-// background, so that no machine waits for them. The log says if events may be
-// missing, but it doesn't promise to notice every loss.
+// It never has a key, only the ID of the pre-auth key. Events are only in the
+// memory of the server, so that no machine waits for them.
 message MachineEvent {
-    // One higher than the event that was stored before. Changes at almost the same
-    // time may be stored in another order than they happened.
+    // One higher than the event before, in this process. Changes at almost the same
+    // time may come in another order than they happened.
     uint64                    sequence           = 1;
     // When it happened, by the clock of the server.
     google.protobuf.Timestamp time               = 2;
@@ -61,8 +53,7 @@ message MachineEvent {
     google.protobuf.Timestamp machine_created_at = 5;
     string                    hostname           = 6;
     string                    given_name         = 7;
-    // Empty if it is not known, for example because the user was renamed before the
-    // event was stored.
+    // Empty if it is not known.
     string                    user               = 8;
     // Only for MOVED.
     string                    previous_user      = 9;
@@ -78,16 +69,13 @@ message MachineEvent {
     // Only for the events of a route.
     string                    route              = 16;
     bool                      route_enabled      = 17;
-    // Only for EVENTS_MISSING.
-    uint64                    missing            = 18;
-    // Only for EVENTS_MISSING: they happened between this and time. time is when the
-    // loss was noticed, so the real span can be shorter.
-    google.protobuf.Timestamp missing_since      = 21;
     // Where the connection came from that registered, authorized or logged out
     // the machine. Empty if there was none, for example on the command line, or
     // if it is not known.
     string                    client_address     = 19;
     MachineEventAddressSource client_address_source = 20;
+
+    reserved 18, 21;
 }
 
 // MachineEventKey describes the pre-auth key that let the machine in.
@@ -95,41 +83,40 @@ message MachineEventKey {
     uint64                    id         = 1;
     bool                      reusable   = 2;
     bool                      ephemeral  = 3;
-    // Empty if the key was deleted before the event was stored. Then nothing but
-    // the ID is known.
+    // Empty if nothing but the ID is known.
     google.protobuf.Timestamp created_at = 4;
-    // How many machines there were with this key, including this one. 0: not known.
-    // It is not counted any more, because the number could be wrong by the time
-    // the event is stored.
-    uint32                    machines   = 5;
+
+    reserved 5;
 }
 
-message WatchMachineEventsRequest {
-    // Events after this sequence are sent. If the log has not got that far, the
-    // call fails with OUT_OF_RANGE: it is not the log that the client knows.
-    uint64 after_sequence = 1;
-    // Start after the newest event and ignore after_sequence.
-    bool   from_now       = 2;
-    // The log that after_sequence belongs to. If it is set and the server has
-    // another one, the call fails with OUT_OF_RANGE.
-    string log_id         = 3;
-}
+message WatchMachineEventsRequest {}
 
-// WatchMachineEventsResponse has either an event or a position. The position
-// comes first, and then again and again as a sign of life.
+// WatchMachineEventsResponse has either an event or a status. The status comes
+// first, again when the client gets its place, and then as a sign of life.
 message WatchMachineEventsResponse {
     oneof content {
-        MachineEventPosition position = 1;
-        MachineEvent         event    = 2;
+        MachineEventStatus status = 1;
+        MachineEvent       event  = 2;
     }
 }
 
-message MachineEventPosition {
-    uint64 newest_sequence  = 1;
-    // Events up to this sequence were cleaned up. If it is higher than the last
-    // sequence that the client has, the client missed events.
-    uint64 removed_sequence = 2;
-    // Changes when the log is made anew. log_id and sequence together identify
-    // an event.
-    string log_id           = 3;
+// MachineEventStatus is about the server process that has the events.
+message MachineEventStatus {
+    // Changes with every start. process_id and sequence together identify an event.
+    string                    process_id = 1;
+    google.protobuf.Timestamp started_at = 2;
+    // Higher in every status of this process.
+    uint64                    number     = 3;
+    // This client gets the events. Otherwise another one does, and this one waits.
+    bool                      active     = 4;
+    // The sequence of the last event that was given to a connection. If a client
+    // that was active before has not got that far, the events between are lost.
+    uint64                    sent       = 5;
+    // Events that were lost in the server, since it started. Their sequences are
+    // left out.
+    uint64                    dropped    = 6;
+    // When the oldest event that is still waiting happened. Empty if there is none.
+    google.protobuf.Timestamp oldest     = 7;
+    // The server is stopping and everything was sent. Nothing comes after this.
+    bool                      ended      = 8;
 }

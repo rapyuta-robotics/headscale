@@ -42,7 +42,7 @@ type KV struct {
 }
 
 func (h *Headscale) initDB() error {
-	db, err := h.openDB(context.Background())
+	db, err := h.openDB()
 	if err != nil {
 		return err
 	}
@@ -235,7 +235,7 @@ func (h *Headscale) initDB() error {
 	return err
 }
 
-func (h *Headscale) openDB(ctx context.Context) (*gorm.DB, error) {
+func (h *Headscale) openDB() (*gorm.DB, error) {
 	var db *gorm.DB
 	var err error
 
@@ -296,30 +296,17 @@ func (h *Headscale) openDB(ctx context.Context) (*gorm.DB, error) {
 
 		sqlDB := stdlib.OpenDB(*pgxConfig)
 
-		// Until it is closed, it has a goroutine, even if it never connects.
-		if err := sqlDB.PingContext(ctx); err != nil {
-			sqlDB.Close()
-
-			return nil, err
-		}
-
 		db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
 			DisableForeignKeyConstraintWhenMigrating: true,
 			Logger:                                   log,
-			DisableAutomaticPing:                     true,
 		})
-		if err != nil {
-			sqlDB.Close()
-
-			return nil, err
-		}
 
 		sqlDB.SetMaxOpenConns(_pgsqlMaxOpenConnections)
 		sqlDB.SetMaxIdleConns(_pgsqlMaxIdleConnections)
 		sqlDB.SetConnMaxLifetime(_pgsqlMaxConnectionLifetime)
 		sqlDB.SetConnMaxIdleTime(_pgsqlMaxConnIdleTime)
 
-		return db, nil
+		return db, err
 	}
 
 	if err != nil {

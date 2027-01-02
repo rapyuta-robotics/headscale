@@ -57,6 +57,14 @@ func addressFromProxy(values []string) clientAddress {
 	return clientAddress{address.Unmap(), v1.MachineEventAddressSource_MACHINE_EVENT_ADDRESS_SOURCE_PROXY}
 }
 
+func (c clientAddress) addTo(event *v1.MachineEvent) *v1.MachineEvent {
+	if c.address.IsValid() {
+		event.ClientAddress, event.ClientAddressSource = c.address.String(), c.source
+	}
+
+	return event
+}
+
 // withClientAddress keeps the address for all requests of a Noise connection.
 func withClientAddress(ctx context.Context, client clientAddress) context.Context {
 	return context.WithValue(ctx, clientAddressKey{}, client)

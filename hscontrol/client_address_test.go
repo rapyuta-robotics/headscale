@@ -67,7 +67,7 @@ func TestClientAddress(t *testing.T) {
 			req.Header["X-Real-Ip"] = test.realIP
 			req.Header.Set("X-Forwarded-For", "198.51.100.1")
 
-			event := (&MachineEvent{}).from(config.clientAddress(req)).toProto()
+			event := config.clientAddress(req).addTo(new(v1.MachineEvent))
 			assert.Equal(t, test.want, event.GetClientAddress())
 			assert.Equal(t, test.source, event.GetClientAddressSource())
 		})
@@ -225,7 +225,7 @@ func TestEventHasTheAddressOfItsConnection(t *testing.T) {
 	require.NoError(t, n.app.ExpireMachine(machine))
 	require.NoError(t, n.app.DeleteMachine(machine))
 
-	events := stored(t, n.app)
+	events := waiting(n.app)
 	require.Equal(t, []v1.MachineEventType{registered, loggedOut, reauthorized, byRequest, deleted}, types(events))
 
 	for i, want := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "", ""} {
@@ -234,8 +234,8 @@ func TestEventHasTheAddressOfItsConnection(t *testing.T) {
 			source = unknownSource
 		}
 
-		assert.Equal(t, want, events[i].toProto().GetClientAddress(), types(events)[i])
-		assert.Equal(t, source, events[i].toProto().GetClientAddressSource(), types(events)[i])
+		assert.Equal(t, want, events[i].GetClientAddress(), types(events)[i])
+		assert.Equal(t, source, events[i].GetClientAddressSource(), types(events)[i])
 	}
 }
 
@@ -267,7 +267,7 @@ func TestManyConnectionsKeepTheirAddresses(t *testing.T) {
 	group.Wait()
 
 	found := make(map[string]string)
-	for _, event := range stored(t, n.app) {
+	for _, event := range waiting(n.app) {
 		found[event.Hostname] = event.ClientAddress
 	}
 
@@ -291,32 +291,9 @@ func TestAddressWithoutATrustedProxy(t *testing.T) {
 			m := newNoiseMachine("one")
 			m.register(t, n.connect(t, m, "192.0.2.1"), preAuthKey(t, n.app, "lab", true, false).Key)
 
-			events := stored(t, n.app)
+			events := waiting(n.app)
 			require.Len(t, events, 1)
 			assert.Equal(t, test.want, events[0].ClientAddress)
 		})
 	}
-}
-
-// A log from before has no columns for the address.
-func TestLogFromBeforeGetsTheAddress(t *testing.T) {
-	app := eventsApp(t, true)
-	user(t, app, "lab")
-	key := preAuthKey(t, app, "lab", true, false)
-	join(t, app, "before", key)
-
-	for _, column := range []string{"client_address", "client_address_source"} {
-		require.NoError(t, app.db.Exec("ALTER TABLE machine_events DROP COLUMN "+column).Error)
-	}
-
-	require.NoError(t, app.initMachineEvents(app.db))
-	join(t, app, "after", key)
-
-	// What a server of the version before writes.
-	require.NoError(t, app.db.Exec("UPDATE machine_events SET client_address = NULL, client_address_source = NULL").Error)
-
-	events := stored(t, app)
-	require.Len(t, events, 2)
-	assert.Empty(t, events[0].toProto().GetClientAddress())
-	assert.Equal(t, unknownSource, events[1].toProto().GetClientAddressSource())
 }
