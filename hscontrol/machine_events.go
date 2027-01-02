@@ -12,20 +12,21 @@ import (
 	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
 )
 
 const (
-	// What waits for a client. Beyond either limit, the oldest events are dropped.
+	// How many events wait for a client. Beyond that, the oldest are dropped.
 	machineEventsLimit = 10_000
-	machineEventsBytes = 16 << 20
 	// machineEventsInterval is the time between two signs of life in a stream.
 	machineEventsInterval = 15 * time.Second
-	// After this time a client has to connect and authenticate again.
+	// A client has to call with a deadline of at most this time. Then it has to
+	// authenticate again, and one that has stopped reading loses its place.
 	machineEventsMaxStream = time.Hour
+	// So many events are sent before a stream looks for something else to do.
+	machineEventsPortion = 100
 	// How long a graceful stop waits for the rest.
 	machineEventsStop = 2 * time.Second
 )
@@ -38,20 +39,24 @@ const (
 type machineEventList struct {
 	process string
 	started time.Time
-	// reader is full while a client gets the events.
-	reader chan struct{}
-	wake   chan struct{}
+	// reader is full while a client gets the events, and clients while another one
+	// waits for that, too.
+	reader, clients chan struct{}
+	wake            chan struct{}
 
 	done     chan struct{}
 	doneOnce sync.Once
 
 	// expiries are the machines that had not expired when the expiry worker last
-	// looked. Only the worker uses it.
+	// looked. Only the worker uses it. It has one entry for each machine that will
+	// expire, and while the worker looks, there are two of these maps.
 	expiries map[uint64]time.Time
 
 	mu      sync.Mutex
 	waiting []*v1.MachineEvent
-	bytes   int
+	// sending says that one more event is on its way. It may come back, so its place
+	// stays reserved.
+	sending bool
 	// sequence is the number of the newest event, sent the one of the last event
 	// that was given to a connection.
 	sequence, sent, dropped uint64
@@ -65,7 +70,8 @@ func newMachineEventList() *machineEventList {
 
 	return &machineEventList{
 		process: hex.EncodeToString(id), started: time.Now(),
-		reader: make(chan struct{}, 1), wake: make(chan struct{}, 1), done: make(chan struct{}),
+		reader: make(chan struct{}, 1), clients: make(chan struct{}, 2), //nolint:gomnd // See clients.
+		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 }
 
@@ -90,9 +96,9 @@ func (l *machineEventList) end() {
 	}
 }
 
-// add describes a change that is done. It never waits for a client, and a panic in
-// the description only costs the event.
-func (l *machineEventList) add(describe func() []*v1.MachineEvent) {
+// add describes a change that is done, or returns nil if there was none. It never
+// waits for a client, and a panic in the description only costs the event.
+func (l *machineEventList) add(describe func() *v1.MachineEvent) {
 	defer func() {
 		if reason := recover(); reason != nil {
 			log.Error().Interface("reason", reason).Msg("Describing a machine event panicked")
@@ -105,28 +111,37 @@ func (l *machineEventList) add(describe func() []*v1.MachineEvent) {
 		}
 	}()
 
-	events, now := describe(), timestamppb.Now()
+	event := describe()
+	if event == nil {
+		return
+	}
+
+	if event.Time == nil {
+		event.Time = timestamppb.Now()
+	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	for _, event := range events {
-		if event.Time == nil {
-			event.Time = now
-		}
+	l.sequence++
+	event.Sequence = l.sequence
+	l.waiting = append(l.waiting, event)
+	machineEvents.WithLabelValues(event.GetType().String()).Inc()
 
-		l.sequence++
-		event.Sequence = l.sequence
-		l.waiting = append(l.waiting, event)
-		l.bytes += proto.Size(event)
-		machineEvents.WithLabelValues(event.GetType().String()).Inc()
-
-		for len(l.waiting) > machineEventsLimit || l.bytes > machineEventsBytes {
-			l.pop()
-			l.drop()
-		}
+	room := machineEventsLimit
+	if l.sending {
+		room--
 	}
 
+	if len(l.waiting) > room {
+		l.pop()
+		l.drop()
+	}
+
+	l.wakeUp()
+}
+
+func (l *machineEventList) wakeUp() {
 	select {
 	case l.wake <- struct{}{}:
 	default:
@@ -143,7 +158,6 @@ func (l *machineEventList) pop() *v1.MachineEvent {
 	event := l.waiting[0]
 	l.waiting[0] = nil
 	l.waiting = l.waiting[1:]
-	l.bytes -= proto.Size(event)
 
 	return event
 }
@@ -156,6 +170,8 @@ func (l *machineEventList) take() *v1.MachineEvent {
 		return nil
 	}
 
+	l.sending = true
+
 	return l.pop()
 }
 
@@ -164,11 +180,12 @@ func (l *machineEventList) taken(event *v1.MachineEvent, sent bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	l.sending = false
+
 	if sent {
 		l.sent = event.GetSequence()
 	} else {
 		l.waiting = slices.Insert(l.waiting, 0, event)
-		l.bytes += proto.Size(event)
 	}
 }
 
@@ -198,6 +215,11 @@ func (api headscaleV1APIServer) WatchMachineEvents(
 		return status.Error(codes.FailedPrecondition, "machine events are not enabled")
 	}
 
+	// gRPC ends even a Send that hangs when this time is over.
+	if end, ok := stream.Context().Deadline(); !ok || time.Until(end) > machineEventsMaxStream {
+		return status.Errorf(codes.InvalidArgument, "the call needs a deadline of at most %s", machineEventsMaxStream)
+	}
+
 	return api.h.machineEvents.watch(stream.Context(), stream.Send)
 }
 
@@ -205,11 +227,21 @@ func (l *machineEventList) watch(
 	ctx context.Context,
 	send func(*v1.WatchMachineEventsResponse) error,
 ) error {
+	select {
+	case l.clients <- struct{}{}:
+		defer func() { <-l.clients }()
+	default:
+		return status.Error(codes.ResourceExhausted, "another client gets the events and one waits")
+	}
+
 	ticker := time.NewTicker(machineEventsInterval)
 	defer ticker.Stop()
 
-	end := time.NewTimer(machineEventsMaxStream)
-	defer end.Stop()
+	// A clean end before the deadline, because that would lose what is on its way.
+	var end <-chan time.Time
+	if deadline, ok := ctx.Deadline(); ok {
+		end = time.After(time.Until(deadline) * 9 / 10) //nolint:gomnd // Leaves some time.
+	}
 
 	// While another client gets the events, this one waits for its place.
 	place, wake := l.reader, (chan struct{})(nil)
@@ -236,18 +268,22 @@ func (l *machineEventList) watch(
 			}
 		case <-ctx.Done():
 			return status.FromContextError(ctx.Err()).Err()
-		case <-end.C:
-			return status.Error(codes.Unavailable, "stream is too old, connect again")
+		case <-end:
+			return status.Error(codes.Unavailable, "the deadline is near, connect again")
 		case <-l.done:
 			if !active() {
 				return status.Error(codes.Unavailable, "server is stopping")
 			}
 
-			if err := l.sendWaiting(ctx, send); err != nil {
-				return err
-			}
+			for {
+				if last := l.status(true, true); last.GetStatus().GetEnded() {
+					return send(last)
+				}
 
-			return send(l.status(true, true))
+				if err := l.sendWaiting(ctx, send); err != nil {
+					return err
+				}
+			}
 		}
 
 		if active() {
@@ -258,13 +294,18 @@ func (l *machineEventList) watch(
 	}
 }
 
-// sendWaiting gives all events to the connection. That doesn't mean that the
-// client has them: if the connection breaks, the numbers show what is missing.
+// sendWaiting gives a portion of the events to the connection. That doesn't mean
+// that the client has them: if the connection breaks, the numbers show what is
+// missing.
 func (l *machineEventList) sendWaiting(
 	ctx context.Context,
 	send func(*v1.WatchMachineEventsResponse) error,
 ) error {
-	for ctx.Err() == nil {
+	for range machineEventsPortion {
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+
 		event := l.take()
 		if event == nil {
 			return nil
@@ -278,12 +319,14 @@ func (l *machineEventList) sendWaiting(
 		}
 	}
 
-	return status.FromContextError(ctx.Err()).Err()
+	l.wakeUp()
+
+	return nil
 }
 
 // recordMachineEvents makes a change and describes it afterwards. The change does
 // nothing more than without the list.
-func (h *Headscale) recordMachineEvents(change func() error, describe func() []*v1.MachineEvent) error {
+func (h *Headscale) recordMachineEvents(change func() error, describe func() *v1.MachineEvent) error {
 	if err := change(); err != nil || h.machineEvents == nil {
 		return err
 	}
@@ -295,10 +338,7 @@ func (h *Headscale) recordMachineEvents(change func() error, describe func() []*
 
 // saveMachine saves machine. describe makes its event, after that.
 func (h *Headscale) saveMachine(machine *Machine, describe func() *v1.MachineEvent) error {
-	return h.recordMachineEvents(
-		func() error { return h.db.Save(machine).Error },
-		func() []*v1.MachineEvent { return []*v1.MachineEvent{describe()} },
-	)
+	return h.recordMachineEvents(func() error { return h.db.Save(machine).Error }, describe)
 }
 
 // removeMachine deletes machine, with an event if it was still there.
@@ -310,7 +350,7 @@ func (h *Headscale) removeMachine(machine *Machine, why v1.MachineEventType) err
 		removed = result.RowsAffected
 
 		return result.Error
-	}, func() []*v1.MachineEvent {
+	}, func() *v1.MachineEvent {
 		if removed == 0 {
 			return nil
 		}
@@ -318,7 +358,7 @@ func (h *Headscale) removeMachine(machine *Machine, why v1.MachineEventType) err
 		event := newMachineEvent(why, machine)
 		event.Expired = machine.isExpired()
 
-		return []*v1.MachineEvent{event}
+		return event
 	})
 }
 
@@ -326,24 +366,22 @@ func (h *Headscale) removeMachine(machine *Machine, why v1.MachineEventType) err
 func (h *Headscale) saveRoute(route *Route, machine *Machine, what v1.MachineEventType) error {
 	return h.recordMachineEvents(
 		func() error { return h.db.Save(route).Error },
-		func() []*v1.MachineEvent { return []*v1.MachineEvent{newRouteEvent(what, route, machine)} },
+		func() *v1.MachineEvent { return newRouteEvent(what, route, machine) },
 	)
 }
 
 func (h *Headscale) deleteRoutes(routes ...Route) error {
-	return h.recordMachineEvents(
-		func() error { return h.db.Unscoped().Delete(&routes).Error },
-		func() []*v1.MachineEvent {
-			events := make([]*v1.MachineEvent, len(routes))
-			for i := range routes {
-				events[i] = newRouteEvent(
-					v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_DELETED, &routes[i], &routes[i].Machine,
-				)
-			}
+	if err := h.db.Unscoped().Delete(&routes).Error; err != nil || h.machineEvents == nil {
+		return err
+	}
 
-			return events
-		},
-	)
+	for i := range routes {
+		h.machineEvents.add(func() *v1.MachineEvent {
+			return newRouteEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_DELETED, &routes[i], &routes[i].Machine)
+		})
+	}
+
+	return nil
 }
 
 // noticeExpiry reports a machine whose time has passed since the worker looked the
@@ -363,11 +401,11 @@ func (l *machineEventList) noticeExpiry(machine *Machine, next map[uint64]time.T
 
 	if before, known := l.expiries[machine.ID]; known && before.Equal(*machine.Expiry) {
 		delete(l.expiries, machine.ID)
-		l.add(func() []*v1.MachineEvent {
+		l.add(func() *v1.MachineEvent {
 			event := newMachineEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED, machine)
 			event.Time = event.Expiry
 
-			return []*v1.MachineEvent{event}
+			return event
 		})
 	}
 }

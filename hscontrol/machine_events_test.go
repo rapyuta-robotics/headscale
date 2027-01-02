@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -513,7 +512,7 @@ func TestStopWithoutAClient(t *testing.T) {
 // What the connection did not take stays at its place.
 func TestBrokenConnectionKeepsTheEvent(t *testing.T) {
 	l := newMachineEventList()
-	event := func(name string) { l.add(func() []*v1.MachineEvent { return []*v1.MachineEvent{{Hostname: name}} }) }
+	event := func(name string) { l.add(func() *v1.MachineEvent { return &v1.MachineEvent{Hostname: name} }) }
 	event("a")
 	event("b")
 	event("c")
@@ -547,32 +546,17 @@ func TestBrokenConnectionKeepsTheEvent(t *testing.T) {
 
 	assert.Equal(t, []string{"a", "b", "c"}, got)
 	assert.Empty(t, l.reader)
-	assert.Zero(t, l.bytes)
 }
 
 func TestFullListDropsTheOldest(t *testing.T) {
 	l := newMachineEventList()
-	many := func(n int, event func() *v1.MachineEvent) {
-		for range n {
-			l.add(func() []*v1.MachineEvent { return []*v1.MachineEvent{event()} })
-		}
+	for range machineEventsLimit + 3 {
+		l.add(func() *v1.MachineEvent { return new(v1.MachineEvent) })
 	}
 
-	many(machineEventsLimit+3, func() *v1.MachineEvent { return new(v1.MachineEvent) })
 	assert.Len(t, l.waiting, machineEventsLimit)
 	assert.EqualValues(t, 4, l.waiting[0].GetSequence(), "the numbers of the lost ones are left out")
 	assert.EqualValues(t, 3, l.status(false, false).GetStatus().GetDropped())
-
-	large := strings.Repeat("x", 1<<20)
-	many(20, func() *v1.MachineEvent { return &v1.MachineEvent{Hostname: large} })
-	assert.LessOrEqual(t, l.bytes, machineEventsBytes)
-	assert.Len(t, l.waiting, 15)
-
-	for len(l.waiting) > 0 {
-		l.pop()
-	}
-
-	assert.Zero(t, l.bytes)
 }
 
 func TestPanicInADescriptionCostsOnlyTheEvent(t *testing.T) {
@@ -587,7 +571,7 @@ func TestPanicInADescriptionCostsOnlyTheEvent(t *testing.T) {
 	now := app.machineEvents.status(false, false).GetStatus()
 	assert.EqualValues(t, 1, now.GetDropped())
 
-	app.machineEvents.add(func() []*v1.MachineEvent { return []*v1.MachineEvent{{}} })
+	app.machineEvents.add(func() *v1.MachineEvent { return new(v1.MachineEvent) })
 	assert.EqualValues(t, 2, waiting(app)[0].GetSequence())
 }
 
@@ -668,4 +652,135 @@ func TestManyMachinesAtOnce(t *testing.T) {
 	}
 
 	assert.Len(t, seen, machines+1)
+}
+
+// anEvent is as large as a real one.
+func anEvent() *v1.MachineEvent {
+	now := time.Now()
+
+	return newAuthorizedEvent(registered, &Machine{
+		ID: 1, MachineKey: "a", Hostname: "robot-0123456789", GivenName: "robot-0123456789-abcdefgh", CreatedAt: now,
+		IPAddresses: MachineAddresses{netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")},
+		Expiry:      &now,
+	}, authorizedBy{
+		method: RegisterMethodAuthKey, user: "network-0123456789abcdef0123456789abcdef",
+		key:    &PreAuthKey{ID: 1, CreatedAt: &now},
+		client: clientAddress{netip.MustParseAddr("192.0.2.1"), v1.MachineEventAddressSource_MACHINE_EVENT_ADDRESS_SOURCE_PROXY},
+	})
+}
+
+// The list gets full while an event is on its way, and then that one comes back.
+func TestEventComesBackToAFullList(t *testing.T) {
+	l := newMachineEventList()
+	l.add(anEvent)
+
+	event := l.take()
+
+	for range machineEventsLimit + 5 {
+		l.add(anEvent)
+	}
+
+	l.taken(event, false)
+	assert.Len(t, l.waiting, machineEventsLimit)
+	assert.EqualValues(t, 1, l.waiting[0].GetSequence())
+
+	now := l.status(false, false).GetStatus()
+	assert.EqualValues(t, 6, now.GetDropped())
+	assert.EqualValues(t, machineEventsLimit, l.sequence-now.GetDropped(), "nothing is lost without a count")
+}
+
+// A client that is connected, but doesn't read, loses its place at its deadline or
+// when it gives up. The list stays within its limit all the time.
+func TestClientThatDoesNotRead(t *testing.T) {
+	app := eventsApp(t, true)
+	conn, ctx := eventsServer(t, app)
+	l := app.machineEvents
+
+	for range machineEventsLimit {
+		l.add(anEvent)
+	}
+
+	for round := range 4 {
+		limited, cancel := context.WithTimeout(ctx, time.Second)
+		_, err := v1.NewHeadscaleServiceClient(conn).WatchMachineEvents(limited, &v1.WatchMachineEventsRequest{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return len(l.reader) == 1 }, time.Second, time.Millisecond)
+
+		for range 2000 {
+			l.add(anEvent)
+		}
+
+		if round%2 == 1 {
+			cancel()
+		}
+
+		require.Eventually(t, func() bool { return len(l.reader)+len(l.clients) == 0 }, 5*time.Second, time.Millisecond)
+		cancel()
+		assert.LessOrEqual(t, len(waiting(app)), machineEventsLimit)
+	}
+
+	// The next one gets all the rest, in order and with nothing twice.
+	client := follow(t, conn, ctx)
+	last := client.place().GetSent()
+	assert.Less(t, last, uint64(machineEventsLimit), "a client that doesn't read takes only what fits into the connection")
+
+	for last < l.sequence {
+		next := client.next().GetEvent().GetSequence()
+		assert.Greater(t, next, last)
+		last = next
+	}
+
+	assert.Empty(t, waiting(app))
+}
+
+func TestClientsAreLimited(t *testing.T) {
+	app := eventsApp(t, true)
+	conn, ctx := eventsServer(t, app)
+
+	first := follow(t, conn, ctx)
+	first.place()
+
+	second := follow(t, conn, ctx)
+	second.next()
+
+	third := follow(t, conn, ctx)
+	_, err := third.stream.Recv()
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	first.cancel()
+	second.place()
+
+	// One without a deadline, like an older client, takes nothing away.
+	for _, much := range []time.Duration{0, 2 * machineEventsMaxStream} {
+		long, cancel := context.WithoutCancel(ctx), func() {}
+		if much > 0 {
+			long, cancel = context.WithTimeout(long, much)
+		}
+
+		_, err = follow(t, conn, long).stream.Recv()
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		cancel()
+	}
+}
+
+// Although there is always another event, the signs of life come, and it ends.
+func TestSteadyLoad(t *testing.T) {
+	l := newMachineEventList()
+
+	ctx, cancel := context.WithTimeout(context.Background(), machineEventsInterval+5*time.Second)
+	defer cancel()
+
+	statuses := 0
+	err := l.watch(ctx, func(answer *v1.WatchMachineEventsResponse) error {
+		if answer.GetStatus() != nil {
+			statuses++
+		}
+
+		l.add(func() *v1.MachineEvent { return new(v1.MachineEvent) })
+
+		return nil
+	})
+	assert.Equal(t, codes.Unavailable, status.Code(err), "before the deadline")
+	assert.Equal(t, 3, statuses)
+	assert.Empty(t, l.reader)
 }

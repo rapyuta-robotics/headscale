@@ -89,6 +89,8 @@ message MachineEventKey {
     reserved 5;
 }
 
+// The call needs a deadline of at most one hour. One client gets the events, one
+// more may wait, and others get RESOURCE_EXHAUSTED.
 message WatchMachineEventsRequest {}
 
 // WatchMachineEventsResponse has either an event or a status. The status comes

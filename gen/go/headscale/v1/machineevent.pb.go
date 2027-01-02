@@ -443,6 +443,8 @@ func (x *MachineEventKey) GetCreatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+// The call needs a deadline of at most one hour. One client gets the events, one
+// more may wait, and others get RESOURCE_EXHAUSTED.
 type WatchMachineEventsRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
