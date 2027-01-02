@@ -556,7 +556,7 @@ func TestNoEventIsSkippedWhenManyJoinAtOnce(t *testing.T) {
 					MachineKey: fmt.Sprintf("m-%d-%d", worker, i), Hostname: "box", UserID: key.UserID,
 					GivenName: fmt.Sprintf("box-%d-%d", worker, i), AuthKeyID: uint(key.ID),
 				}
-				assert.NoError(t, app.saveMachine(machine, newMachineEvent(registered, machine)))
+				assert.NoError(t, app.saveMachine(machine, func() *MachineEvent { return newMachineEvent(registered, machine) }))
 			}
 		}()
 	}
@@ -708,7 +708,7 @@ func writeMachines(t *testing.T, name string) {
 
 		id := fmt.Sprintf("%s-%d", name, i)
 		machine := &Machine{MachineKey: id, Hostname: id, GivenName: id, UserID: 1, AuthKeyID: 1}
-		require.NoError(t, app.saveMachine(machine, newMachineEvent(registered, machine)))
+		require.NoError(t, app.saveMachine(machine, func() *MachineEvent { return newMachineEvent(registered, machine) }))
 	}
 
 	app.machineEvents.finish()

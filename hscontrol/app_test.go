@@ -1,6 +1,7 @@
 package hscontrol
 
 import (
+	"context"
 	"net/netip"
 	"os"
 	"testing"
@@ -53,7 +54,7 @@ func (s *Suite) ResetDB(c *check.C) {
 	if err != nil {
 		c.Fatal(err)
 	}
-	db, err := app.openDB()
+	db, err := app.openDB(context.Background())
 	if err != nil {
 		c.Fatal(err)
 	}

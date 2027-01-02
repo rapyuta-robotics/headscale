@@ -442,7 +442,9 @@ func (h *Headscale) expireMachine(
 
 	h.setLastStateChangeToNow(machine.User)
 
-	if err := h.saveMachine(machine, newMachineEvent(why, machine).from(client)); err != nil {
+	if err := h.saveMachine(machine, func() *MachineEvent {
+		return newMachineEvent(why, machine).from(client)
+	}); err != nil {
 		return fmt.Errorf("failed to expire machine in the database: %w", err)
 	}
 
@@ -501,15 +503,18 @@ func (h *Headscale) refreshMachine(
 	client clientAddress,
 ) error {
 	now := time.Now()
+	key := machine.AuthKeyID
 
 	machine.LastSuccessfulUpdate = &now
 	machine.Expiry = &expiry
 
 	h.setLastStateChangeToNow(machine.User)
 
-	if err := h.saveMachine(machine, newAuthorizedEvent(
-		v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, machine, registerMethod,
-	).from(client)); err != nil {
+	if err := h.saveMachine(machine, func() *MachineEvent {
+		return newAuthorizedEvent(
+			v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, machine, registerMethod, key,
+		).from(client)
+	}); err != nil {
 		return fmt.Errorf(
 			"failed to refresh machine (update expiration) in the database: %w",
 			err,
@@ -963,13 +968,17 @@ func (h *Headscale) registerMachine(machine Machine, client clientAddress) (*Mac
 		Str("user", machine.User.Name).
 		Msg("Registering machine")
 
+	key := machine.AuthKeyID
+
 	// If the machine exists and we had already IPs for it, we just save it
 	// so we store the machine.Expire and machine.Nodekey that has been set when
 	// adding it to the registrationCache
 	if len(machine.IPAddresses) > 0 {
-		if err := h.saveMachine(&machine, newAuthorizedEvent(
-			v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, &machine, machine.RegisterMethod,
-		).from(client)); err != nil {
+		if err := h.saveMachine(&machine, func() *MachineEvent {
+			return newAuthorizedEvent(
+				v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, &machine, machine.RegisterMethod, key,
+			).from(client)
+		}); err != nil {
 			return nil, fmt.Errorf("failed register existing machine in the database: %w", err)
 		}
 
@@ -1004,9 +1013,11 @@ func (h *Headscale) registerMachine(machine Machine, client clientAddress) (*Mac
 
 	machine.IPAddresses = ips
 
-	if err := h.saveMachine(&machine, newAuthorizedEvent(
-		v1.MachineEventType_MACHINE_EVENT_TYPE_REGISTERED, &machine, machine.RegisterMethod,
-	).from(client)); err != nil {
+	if err := h.saveMachine(&machine, func() *MachineEvent {
+		return newAuthorizedEvent(
+			v1.MachineEventType_MACHINE_EVENT_TYPE_REGISTERED, &machine, machine.RegisterMethod, key,
+		).from(client)
+	}); err != nil {
 		return nil, fmt.Errorf("failed register(save) machine in the database: %w", err)
 	}
 

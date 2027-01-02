@@ -1258,7 +1258,8 @@
           "type": "string"
         },
         "user": {
-          "type": "string"
+          "type": "string",
+          "description": "Empty if it is not known, for example because the user was renamed before the\nevent was stored."
         },
         "previousUser": {
           "type": "string",
@@ -1306,7 +1307,7 @@
         "missingSince": {
           "type": "string",
           "format": "date-time",
-          "description": "Only for EVENTS_MISSING: they happened between this and time."
+          "description": "Only for EVENTS_MISSING: they happened between this and time. time is when the\nloss was noticed, so the real span can be shorter."
         },
         "clientAddress": {
           "type": "string",
@@ -1392,7 +1393,7 @@
         "MACHINE_EVENT_TYPE_EVENTS_MISSING"
       ],
       "default": "MACHINE_EVENT_TYPE_UNSPECIFIED",
-      "description": " - MACHINE_EVENT_TYPE_REGISTERED: A new machine was registered.\n - MACHINE_EVENT_TYPE_REAUTHORIZED: A known machine was authorized again.\n - MACHINE_EVENT_TYPE_LOGGED_OUT: The client logged out.\n - MACHINE_EVENT_TYPE_EXPIRED: The expiry time of the machine has passed.\n - MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST: The machine was expired through the API or the command line.\n - MACHINE_EVENT_TYPE_DELETED: The machine was deleted through the API or the command line.\n - MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED: An ephemeral machine was removed after its logout or after it had been\ninactive for too long.\n - MACHINE_EVENT_TYPE_MOVED: The machine was moved to another user.\n - MACHINE_EVENT_TYPE_EVENTS_MISSING: Something happened before this that is not in the log. missing says how\nmany events could not be stored. It is 0 if nobody knows whether there were\nany: a server ended without storing everything, or nobody kept the log for\na while."
+      "description": " - MACHINE_EVENT_TYPE_REGISTERED: A new machine was registered.\n - MACHINE_EVENT_TYPE_REAUTHORIZED: A known machine was authorized again.\n - MACHINE_EVENT_TYPE_LOGGED_OUT: The client logged out.\n - MACHINE_EVENT_TYPE_EXPIRED: The expiry time of the machine has passed.\n - MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST: The machine was expired through the API or the command line.\n - MACHINE_EVENT_TYPE_DELETED: The machine was deleted through the API or the command line.\n - MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED: An ephemeral machine was removed after its logout or after it had been\ninactive for too long.\n - MACHINE_EVENT_TYPE_MOVED: The machine was moved to another user.\n - MACHINE_EVENT_TYPE_EVENTS_MISSING: Something happened before this that is not in the log. missing says how\nmany events could not be stored. It is 0 if nobody knows whether there were\nany: a server ended without storing everything, or nobody kept the log for\na while.\nA server that ended before it reached the log for the first time is not\nnoticed."
     },
     "v1MoveMachineResponse": {
       "type": "object",

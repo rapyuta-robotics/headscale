@@ -32,6 +32,8 @@ enum MachineEventType {
     // many events could not be stored. It is 0 if nobody knows whether there were
     // any: a server ended without storing everything, or nobody kept the log for
     // a while.
+    // A server that ended before it reached the log for the first time is not
+    // noticed.
     MACHINE_EVENT_TYPE_EVENTS_MISSING     = 14;
 }
 
@@ -59,6 +61,8 @@ message MachineEvent {
     google.protobuf.Timestamp machine_created_at = 5;
     string                    hostname           = 6;
     string                    given_name         = 7;
+    // Empty if it is not known, for example because the user was renamed before the
+    // event was stored.
     string                    user               = 8;
     // Only for MOVED.
     string                    previous_user      = 9;
@@ -76,7 +80,8 @@ message MachineEvent {
     bool                      route_enabled      = 17;
     // Only for EVENTS_MISSING.
     uint64                    missing            = 18;
-    // Only for EVENTS_MISSING: they happened between this and time.
+    // Only for EVENTS_MISSING: they happened between this and time. time is when the
+    // loss was noticed, so the real span can be shorter.
     google.protobuf.Timestamp missing_since      = 21;
     // Where the connection came from that registered, authorized or logged out
     // the machine. Empty if there was none, for example on the command line, or

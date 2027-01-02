@@ -27,7 +27,8 @@ const (
 	machineEventLogRow = 1
 
 	// Changes whose events are not stored yet. If there are more, their events
-	// are dropped and counted.
+	// are dropped and counted. This limits neither the number of events nor their
+	// size: one change can remove many routes.
 	machineEventsQueue = 1000
 	machineEventsBatch = 50
 	// The log has its own few connections, so it can't use up the others.
@@ -76,7 +77,8 @@ type MachineEventLog struct {
 
 // MachineEventWriter is a server that writes to the log. It removes its row when
 // it stops and everything is stored. A row that is left behind means that events
-// after CompleteUntil may be missing.
+// after CompleteUntil may be missing. A server that ends before it wrote its first
+// row leaves no trace.
 type MachineEventWriter struct {
 	ID            string `gorm:"primaryKey"`
 	AliveAt       time.Time
@@ -127,6 +129,12 @@ type MachineEvent struct {
 	ClientAddressSource int32
 }
 
+// machineChange is a change that is done, and when it began.
+type machineChange struct {
+	began  time.Time
+	events []MachineEvent
+}
+
 // machineEventLog takes the events of a change without waiting. One goroutine
 // stores them. Subscribers read them from the database, so one that is slow or
 // dead holds nothing up.
@@ -135,11 +143,10 @@ type machineEventLog struct {
 	subscribers chan struct{}
 
 	// writer is the ID of this process in the log.
-	writer  string
-	started time.Time
+	writer string
 	// db is nil until the log is ready.
 	db    atomic.Pointer[gorm.DB]
-	queue chan []MachineEvent
+	queue chan machineChange
 	// open is the number of changes whose events are not stored yet, including
 	// those that are only just happening.
 	open atomic.Int64
@@ -155,6 +162,8 @@ type machineEventLog struct {
 	// The events that were dropped and are not in the log yet.
 	missing      uint64
 	missingSince time.Time
+	// Everything that this process did before is stored.
+	completeUntil time.Time
 }
 
 func newMachineEventLog(config MachineEventsConfig) *machineEventLog {
@@ -162,12 +171,13 @@ func newMachineEventLog(config MachineEventsConfig) *machineEventLog {
 		config:      config,
 		subscribers: make(chan struct{}, max(config.MaxSubscribers, 1)),
 		writer:      randomID(),
-		started:     time.Now().UTC(),
-		queue:       make(chan []MachineEvent, machineEventsQueue),
+		queue:       make(chan machineChange, machineEventsQueue),
 		done:        make(chan struct{}),
 		stop:        make(chan struct{}),
 		stopped:     make(chan struct{}),
 		wake:        make(chan struct{}),
+
+		completeUntil: time.Now().UTC(),
 	}
 }
 
@@ -202,22 +212,26 @@ func (l *machineEventLog) finish() {
 	}
 }
 
-// offer hands over the events of a change. It never waits.
-func (l *machineEventLog) offer(events []*MachineEvent) {
-	stored := false
+// offer describes a change and hands that over. It never waits, and a panic in the
+// description doesn't get further than this.
+func (l *machineEventLog) offer(began time.Time, describe func() []*MachineEvent) {
+	// If even the number is not known, it is at least one.
+	lost := 1
 
 	defer func() {
 		if reason := recover(); reason != nil {
-			log.Error().Interface("reason", reason).Msg("Handing over machine events panicked")
+			log.Error().Interface("reason", reason).Msg("Describing machine events panicked")
 		}
 
-		if !stored {
-			l.lose(len(events))
+		if lost >= 0 {
+			l.lose(lost, began)
 			l.open.Add(-1)
 		}
 	}()
 
-	now, values := time.Now().UTC(), make([]MachineEvent, len(events))
+	events, now := describe(), time.Now().UTC()
+	values := make([]MachineEvent, len(events))
+
 	for i, event := range events {
 		event.OccurredAt = &now
 		key := event.key()
@@ -226,15 +240,20 @@ func (l *machineEventLog) offer(events []*MachineEvent) {
 		values[i] = *event
 	}
 
+	if lost = len(values); lost == 0 {
+		return
+	}
+
 	select {
-	case l.queue <- values:
-		stored = true
+	case l.queue <- machineChange{began, values}:
+		// Whoever stores them counts from here.
+		lost = -1
 	default:
 	}
 }
 
-// lose counts events that will not be stored.
-func (l *machineEventLog) lose(events int) {
+// lose counts events that will not be stored, of a change that began at a time.
+func (l *machineEventLog) lose(events int, began time.Time) {
 	if events == 0 {
 		return
 	}
@@ -244,11 +263,16 @@ func (l *machineEventLog) lose(events int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.missing == 0 {
-		l.missingSince = time.Now().UTC()
+	l.miss(uint64(events), began)
+}
+
+// miss needs the lock.
+func (l *machineEventLog) miss(events uint64, since time.Time) {
+	if l.missing == 0 || since.Before(l.missingSince) {
+		l.missingSince = since
 	}
 
-	l.missing += uint64(events)
+	l.missing += events
 }
 
 // takeMissing returns the event for what was lost, or nil.
@@ -318,19 +342,17 @@ func (h *Headscale) signOfLife(tx *gorm.DB) error {
 	l := h.machineEvents
 	// Taken first: a change that begins after this is later than now.
 	now := time.Now().UTC()
-	writer := &MachineEventWriter{ID: l.writer, AliveAt: now, CompleteUntil: l.started}
-	update := []string{"alive_at"}
 
 	l.mu.Lock()
 	if l.open.Load() == 0 && l.missing == 0 {
-		writer.CompleteUntil = now
-
-		update = append(update, "complete_until")
+		l.completeUntil = now
 	}
+
+	writer := &MachineEventWriter{ID: l.writer, AliveAt: now, CompleteUntil: l.completeUntil}
 	l.mu.Unlock()
 
 	if err := tx.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns(update),
+		Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"alive_at", "complete_until"}),
 	}).Create(writer).Error; err != nil {
 		return err
 	}
@@ -403,18 +425,25 @@ func newMachineEvent(what v1.MachineEventType, machine *Machine) *MachineEvent {
 	return event
 }
 
-// newAuthorizedEvent has a pre-auth key only if this authorization used one. A
-// machine keeps the ID of its first key when it is authorized another way.
+// newAuthorizedEvent has a pre-auth key only if this authorization used one. key
+// is its ID from before machine was saved: saving puts the first key of the
+// machine back.
 func newAuthorizedEvent(
 	what v1.MachineEventType,
 	machine *Machine,
 	registerMethod string,
+	key uint,
 ) *MachineEvent {
 	event := newMachineEvent(what, machine)
 	event.RegisterMethod = registerMethod
 
 	if registerMethod != RegisterMethodAuthKey {
-		event.AuthKeyID = 0
+		key = 0
+	}
+
+	if event.AuthKeyID != uint64(key) {
+		event.AuthKeyID = uint64(key)
+		event.AuthKeyReusable, event.AuthKeyEphemeral, event.AuthKeyCreatedAt = false, false, nil
 	}
 
 	return event
@@ -428,65 +457,57 @@ func (event *MachineEvent) from(client clientAddress) *MachineEvent {
 	return event
 }
 
-// saveMachine saves machine together with its event.
-func (h *Headscale) saveMachine(machine *Machine, event *MachineEvent) error {
-	return h.recordMachineEvents(func() ([]*MachineEvent, error) {
-		if err := h.db.Save(machine).Error; err != nil {
-			return nil, err
-		}
-
-		// A new machine has these only now.
-		event.MachineID = machine.ID
-		if event.MachineCreatedAt == nil {
-			created := machine.CreatedAt
-			event.MachineCreatedAt = &created
-		}
-
-		return []*MachineEvent{event}, nil
-	})
+// saveMachine saves machine. describe makes its event, after that.
+func (h *Headscale) saveMachine(machine *Machine, describe func() *MachineEvent) error {
+	return h.recordMachineEvents(
+		func() error { return h.db.Save(machine).Error },
+		func() []*MachineEvent { return []*MachineEvent{describe()} },
+	)
 }
 
-// removeMachine deletes machine together with its event.
+// removeMachine deletes machine, with an event if it was still there.
 func (h *Headscale) removeMachine(machine *Machine, why v1.MachineEventType) error {
-	return h.recordMachineEvents(func() ([]*MachineEvent, error) {
+	var removed int64
+
+	return h.recordMachineEvents(func() error {
 		result := h.db.Unscoped().Delete(machine)
-		if result.Error != nil || result.RowsAffected == 0 {
-			return nil, result.Error
+		removed = result.RowsAffected
+
+		return result.Error
+	}, func() []*MachineEvent {
+		if removed == 0 {
+			return nil
 		}
 
 		event := newMachineEvent(why, machine)
 		event.Expired = machine.isExpired()
 
-		return []*MachineEvent{event}, nil
+		return []*MachineEvent{event}
 	})
 }
 
-// saveRoute saves a route of machine together with its event.
+// saveRoute saves a route of machine, with its event.
 func (h *Headscale) saveRoute(route *Route, machine *Machine, what v1.MachineEventType) error {
-	return h.recordMachineEvents(func() ([]*MachineEvent, error) {
-		if err := h.db.Save(route).Error; err != nil {
-			return nil, err
-		}
-
-		return []*MachineEvent{newRouteEvent(what, route, machine)}, nil
-	})
+	return h.recordMachineEvents(
+		func() error { return h.db.Save(route).Error },
+		func() []*MachineEvent { return []*MachineEvent{newRouteEvent(what, route, machine)} },
+	)
 }
 
 func (h *Headscale) deleteRoutes(routes ...Route) error {
-	return h.recordMachineEvents(func() ([]*MachineEvent, error) {
-		if err := h.db.Unscoped().Delete(&routes).Error; err != nil {
-			return nil, err
-		}
+	return h.recordMachineEvents(
+		func() error { return h.db.Unscoped().Delete(&routes).Error },
+		func() []*MachineEvent {
+			events := make([]*MachineEvent, len(routes))
+			for i := range routes {
+				events[i] = newRouteEvent(
+					v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_DELETED, &routes[i], &routes[i].Machine,
+				)
+			}
 
-		events := make([]*MachineEvent, len(routes))
-		for i := range routes {
-			events[i] = newRouteEvent(
-				v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_DELETED, &routes[i], &routes[i].Machine,
-			)
-		}
-
-		return events, nil
-	})
+			return events
+		},
+	)
 }
 
 func newRouteEvent(what v1.MachineEventType, route *Route, machine *Machine) *MachineEvent {
@@ -504,32 +525,29 @@ func newRouteEvent(what v1.MachineEventType, route *Route, machine *Machine) *Ma
 //
 // So a crash between the two loses events. The log then says that some may be
 // missing, see MachineEventWriter. It doesn't promise to be complete.
-func (h *Headscale) recordMachineEvents(change func() ([]*MachineEvent, error)) error {
+func (h *Headscale) recordMachineEvents(change func() error, describe func() []*MachineEvent) error {
 	l := h.machineEvents
 	if l == nil {
-		_, err := change()
-
-		return err
+		return change()
 	}
 
-	handedOver := false
+	began, changed := time.Now().UTC(), false
 
 	l.open.Add(1)
 
 	defer func() {
-		if !handedOver {
+		if !changed {
 			l.open.Add(-1)
 		}
 	}()
 
-	events, err := change()
-	if err != nil || len(events) == 0 {
+	if err := change(); err != nil {
 		return err
 	}
 
-	handedOver = true
+	changed = true
 
-	l.offer(events)
+	l.offer(began, describe)
 
 	return nil
 }
@@ -591,7 +609,7 @@ func (h *Headscale) openMachineEvents(ctx context.Context) error {
 
 	if h.dbType == Postgres {
 		var err error
-		if db, err = h.openDB(); err != nil {
+		if db, err = h.openDB(ctx); err != nil {
 			return err
 		}
 
@@ -654,15 +672,19 @@ func (l *machineEventLog) pause(d time.Duration) bool {
 
 // storeMachineEvents stores the events of a change, and of others that wait. It
 // tries again for a while.
-func (h *Headscale) storeMachineEvents(ctx context.Context, first []MachineEvent) {
+func (h *Headscale) storeMachineEvents(ctx context.Context, first machineChange) {
 	l := h.machineEvents
-	changes := int64(1)
+	changes, began := int64(1), first.began
 
 	var events []*MachineEvent
 
-	add := func(change []MachineEvent) {
-		for i := range change {
-			events = append(events, &change[i])
+	add := func(change machineChange) {
+		if change.began.Before(began) {
+			began = change.began
+		}
+
+		for i := range change.events {
+			events = append(events, &change.events[i])
 		}
 	}
 	add(first)
@@ -684,7 +706,7 @@ func (h *Headscale) storeMachineEvents(ctx context.Context, first []MachineEvent
 
 	for h.appendAndNotify(ctx, events...) != nil {
 		if time.Since(start) >= machineEventsGiveUp || !l.pause(machineEventsRetry) {
-			l.lose(len(events))
+			l.lose(len(events), began)
 
 			return
 		}
@@ -781,16 +803,19 @@ func (h *Headscale) storeTheRest(ctx context.Context) {
 	})
 }
 
-// complete adds what the machine itself doesn't have. It reads only what never
-// changes. What is gone by now stays unknown.
+// complete adds what the machine itself doesn't have. What is gone by now, or may
+// have been different when the event happened, stays unknown.
 func (event *MachineEvent) complete(tx *gorm.DB) error {
 	if event.UserName == "" && event.UserID != 0 {
 		var user User
-		if err := tx.Select("id", "name").Limit(1).Find(&user, event.UserID).Error; err != nil {
+		if err := tx.Select("id", "name", "updated_at").Limit(1).Find(&user, event.UserID).Error; err != nil {
 			return err
 		}
 
-		event.UserName = user.Name
+		// A user can be renamed.
+		if event.OccurredAt != nil && !user.UpdatedAt.After(*event.OccurredAt) {
+			event.UserName = user.Name
+		}
 	}
 
 	if event.AuthKeyID == 0 || event.AuthKeyCreatedAt != nil {
@@ -1064,8 +1089,7 @@ func (h *Headscale) recordMissingMachineEvents(ctx context.Context) error {
 		h.machineEvents.mu.Lock()
 		defer h.machineEvents.mu.Unlock()
 
-		h.machineEvents.missing += event.Missing
-		h.machineEvents.missingSince = *event.MissingSince
+		h.machineEvents.miss(event.Missing, *event.MissingSince)
 	}
 
 	return err
@@ -1089,9 +1113,10 @@ func (h *Headscale) signOfLifeAndDeath(ctx context.Context) error {
 		for _, writer := range gone {
 			reported = true
 
-			// It may have worked until its next sign of life.
+			// Nobody knows how long it worked without a sign of life, or if it
+			// still does.
 			if _, err := h.appendMachineEvents(tx,
-				missingEvent(0, writer.CompleteUntil, writer.AliveAt.Add(machineEventsInterval))); err != nil {
+				missingEvent(0, writer.CompleteUntil, time.Now())); err != nil {
 				return err
 			}
 		}

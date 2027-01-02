@@ -3,7 +3,9 @@ package hscontrol
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -70,7 +72,7 @@ func enterAll(t *testing.T, app *Headscale, name string, machines int, key *PreA
 			<-start
 
 			begin := time.Now()
-			assert.NoError(t, app.saveMachine(machine, newMachineEvent(registered, machine)))
+			assert.NoError(t, app.saveMachine(machine, func() *MachineEvent { return newMachineEvent(registered, machine) }))
 			times[i] = time.Since(begin)
 		}()
 	}
@@ -88,8 +90,8 @@ func TestHeldLogHoldsNoMachineUp(t *testing.T) {
 	release := hold(t, app, lockLog)
 
 	for len(app.machineEvents.queue) < machineEventsQueue {
-		assert.NoError(t, app.recordMachineEvents(func() ([]*MachineEvent, error) {
-			return []*MachineEvent{{MachineID: 1 << 40}}, nil
+		assert.NoError(t, app.recordMachineEvents(func() error { return nil }, func() []*MachineEvent {
+			return []*MachineEvent{{MachineID: 1 << 40}}
 		}))
 	}
 
@@ -167,18 +169,17 @@ func TestLateEventOfARemovedMachine(t *testing.T) {
 	committed, goOn, finished := make(chan struct{}), make(chan struct{}), make(chan error)
 
 	go func() {
-		finished <- app.recordMachineEvents(func() ([]*MachineEvent, error) {
+		finished <- app.recordMachineEvents(func() error {
 			machine = &Machine{MachineKey: "a", Hostname: "a", GivenName: "a", UserID: key.UserID, AuthKeyID: uint(key.ID)}
-			if err := app.db.Save(machine).Error; err != nil {
-				return nil, err
-			}
 
+			return app.db.Save(machine).Error
+		}, func() []*MachineEvent {
 			event := newMachineEvent(registered, machine)
 
 			close(committed)
 			<-goOn
 
-			return []*MachineEvent{event}, nil
+			return []*MachineEvent{event}
 		})
 	}()
 
@@ -191,6 +192,14 @@ func TestLateEventOfARemovedMachine(t *testing.T) {
 	var writer MachineEventWriter
 	require.NoError(t, app.db.First(&writer).Error)
 	assert.True(t, writer.CompleteUntil.Before(writer.AliveAt), "a change is not handed over yet")
+
+	// Another server took this one for dead. It comes back with the same time.
+	require.NoError(t, app.db.Delete(&writer).Error)
+	require.NoError(t, app.signOfLife(app.db))
+
+	var again MachineEventWriter
+	require.NoError(t, app.db.First(&again).Error)
+	assert.True(t, writer.CompleteUntil.Equal(again.CompleteUntil))
 
 	close(goOn)
 	require.NoError(t, <-finished)
@@ -208,10 +217,14 @@ func TestCrashIsReported(t *testing.T) {
 	app := eventsApp(t, true)
 	stored(t, app)
 
+	// It could not reach the log any more, but went on for a while. The last
+	// change was 25 seconds after the last sign of life.
 	crashed := MachineEventWriter{
-		ID: "crashed", AliveAt: time.Now().UTC().Add(-2 * machineEventsSilence),
-		CompleteUntil: time.Now().UTC().Add(-3 * machineEventsSilence),
+		ID: "crashed", AliveAt: time.Now().UTC().Add(-machineEventsSilence - time.Second),
+		CompleteUntil: time.Now().UTC().Add(-machineEventsSilence - 2*time.Second),
 	}
+	lost := crashed.AliveAt.Add(25 * time.Second)
+
 	require.NoError(t, app.db.Create(&crashed).Error)
 	require.NoError(t, app.signOfLifeAndDeath(context.Background()))
 	require.NoError(t, app.signOfLifeAndDeath(context.Background()))
@@ -220,7 +233,8 @@ func TestCrashIsReported(t *testing.T) {
 	require.Equal(t, []v1.MachineEventType{missing}, types(events))
 	assert.Zero(t, events[0].Missing)
 	assert.WithinDuration(t, crashed.CompleteUntil, events[0].toProto().GetMissingSince().AsTime(), time.Millisecond)
-	assert.WithinDuration(t, crashed.AliveAt.Add(machineEventsInterval), events[0].toProto().GetTime().AsTime(), time.Millisecond)
+	assert.WithinDuration(t, time.Now(), events[0].toProto().GetTime().AsTime(), 10*time.Second)
+	assert.True(t, events[0].MissingSince.Before(lost) && events[0].OccurredAt.After(lost))
 
 	var writers []MachineEventWriter
 	require.NoError(t, app.db.Find(&writers).Error)
@@ -245,12 +259,16 @@ func TestGracefulStopStoresTheRest(t *testing.T) {
 func TestStopDoesNotWaitForAHeldLog(t *testing.T) {
 	app, key := postgresApp(t)
 	release := hold(t, app, lockLog)
+	before := time.Now()
 	enterAll(t, app, "last", 10, key)
 
 	start := time.Now()
 	app.machineEvents.finish()
 	assert.Less(t, time.Since(start), 2*machineEventsStop)
 	release()
+
+	assert.EqualValues(t, 10, app.machineEvents.missing)
+	assert.WithinRange(t, app.machineEvents.missingSince, before, start, "from the first change, not from giving up")
 
 	var writers int64
 	require.NoError(t, app.db.Model(&MachineEventWriter{}).Count(&writers).Error)
@@ -275,9 +293,11 @@ func TestStartDoesNotWaitForTheLog(t *testing.T) {
 func TestPanicStaysInTheLog(t *testing.T) {
 	app := eventsApp(t, true)
 
-	require.NoError(t, app.recordMachineEvents(func() ([]*MachineEvent, error) {
-		return []*MachineEvent{nil}, nil
-	}))
+	user(t, app, "one")
+
+	machine := &Machine{MachineKey: "a", Hostname: "a", GivenName: "a", UserID: 1}
+	require.NoError(t, app.saveMachine(machine, func() *MachineEvent { panic("no") }))
+	assert.NotZero(t, machine.ID)
 	require.ErrorIs(t, app.machineEvents.try(context.Background(), time.Second, "",
 		func(context.Context) error { panic("no") }), errMachineEventsPanic)
 	stored(t, app)
@@ -356,4 +376,71 @@ func TestClientLearnsThatEventsWereRemoved(t *testing.T) {
 			assert.Equal(t, want, event.GetEvent().GetSequence())
 		}
 	}
+}
+
+// Each attempt to open the log has its own pool. It has to be gone afterwards.
+func TestFailedOpeningLeavesNothingBehind(t *testing.T) {
+	app, _ := postgresApp(t)
+	app.machineEvents.finish()
+
+	direct := app.dbString
+
+	// It takes the connection and never answers.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { silent.Close() })
+
+	app.machineEvents = newMachineEventLog(app.cfg.MachineEvents)
+	attempt := func(limit time.Duration) error {
+		return app.machineEvents.try(context.Background(), limit, "", app.openMachineEvents)
+	}
+	goroutines := runtime.NumGoroutine()
+
+	app.dbString = "host=127.0.0.1 port=1 dbname=x user=x sslmode=disable"
+	for range 50 {
+		require.Error(t, attempt(time.Second))
+	}
+
+	_, port, err := net.SplitHostPort(silent.Addr().String())
+	require.NoError(t, err)
+
+	app.dbString = "host=127.0.0.1 port=" + port + " dbname=x user=x sslmode=disable"
+	start := time.Now()
+
+	for range 10 {
+		require.Error(t, attempt(50*time.Millisecond))
+	}
+
+	assert.Less(t, time.Since(start), 5*time.Second, "the attempt ends with its limit")
+	assert.Eventually(t, func() bool { return runtime.NumGoroutine() <= goroutines+2 }, 10*time.Second, 10*time.Millisecond)
+
+	app.dbString = direct
+	go app.keepMachineEvents()
+
+	assert.Empty(t, stored(t, app))
+	require.Eventually(t, func() bool { return app.machineEvents.db.Load() != nil }, time.Minute, time.Millisecond)
+}
+
+// The name of the user is read later. It must not be one from later.
+func TestRenamedUserIsUnknown(t *testing.T) {
+	app, key := postgresApp(t)
+	enterAll(t, app, "before", 1, key)
+	require.Equal(t, "one", stored(t, app)[0].UserName)
+
+	release := hold(t, app, lockLog)
+	// The worker has to wait before it reads the name.
+	enterAll(t, app, "blocks", 1, key)
+	require.Eventually(t, func() bool { return len(app.machineEvents.queue) == 0 }, time.Minute, time.Millisecond)
+	enterAll(t, app, "renamed", 1, key)
+	require.NoError(t, app.RenameUser("one", "two"))
+	release()
+	enterAll(t, app, "after", 1, key)
+
+	names := make(map[string]string)
+	for _, event := range stored(t, app) {
+		names[event.Hostname] = event.UserName
+	}
+
+	assert.Empty(t, names["renamed"])
+	assert.Equal(t, "two", names["after"])
 }

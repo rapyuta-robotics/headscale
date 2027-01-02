@@ -51,6 +51,8 @@ const (
 	// many events could not be stored. It is 0 if nobody knows whether there were
 	// any: a server ended without storing everything, or nobody kept the log for
 	// a while.
+	// A server that ended before it reached the log for the first time is not
+	// noticed.
 	MachineEventType_MACHINE_EVENT_TYPE_EVENTS_MISSING MachineEventType = 14
 )
 
@@ -190,7 +192,9 @@ type MachineEvent struct {
 	MachineCreatedAt *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=machine_created_at,json=machineCreatedAt,proto3" json:"machine_created_at,omitempty"`
 	Hostname         string                 `protobuf:"bytes,6,opt,name=hostname,proto3" json:"hostname,omitempty"`
 	GivenName        string                 `protobuf:"bytes,7,opt,name=given_name,json=givenName,proto3" json:"given_name,omitempty"`
-	User             string                 `protobuf:"bytes,8,opt,name=user,proto3" json:"user,omitempty"`
+	// Empty if it is not known, for example because the user was renamed before the
+	// event was stored.
+	User string `protobuf:"bytes,8,opt,name=user,proto3" json:"user,omitempty"`
 	// Only for MOVED.
 	PreviousUser string   `protobuf:"bytes,9,opt,name=previous_user,json=previousUser,proto3" json:"previous_user,omitempty"`
 	IpAddresses  []string `protobuf:"bytes,10,rep,name=ip_addresses,json=ipAddresses,proto3" json:"ip_addresses,omitempty"`
@@ -207,7 +211,8 @@ type MachineEvent struct {
 	RouteEnabled bool   `protobuf:"varint,17,opt,name=route_enabled,json=routeEnabled,proto3" json:"route_enabled,omitempty"`
 	// Only for EVENTS_MISSING.
 	Missing uint64 `protobuf:"varint,18,opt,name=missing,proto3" json:"missing,omitempty"`
-	// Only for EVENTS_MISSING: they happened between this and time.
+	// Only for EVENTS_MISSING: they happened between this and time. time is when the
+	// loss was noticed, so the real span can be shorter.
 	MissingSince *timestamppb.Timestamp `protobuf:"bytes,21,opt,name=missing_since,json=missingSince,proto3" json:"missing_since,omitempty"`
 	// Where the connection came from that registered, authorized or logged out
 	// the machine. Empty if there was none, for example on the command line, or
