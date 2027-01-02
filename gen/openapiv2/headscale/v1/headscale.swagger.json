@@ -1233,11 +1233,12 @@
         "sequence": {
           "type": "string",
           "format": "uint64",
-          "description": "One higher than the event before, in the order of the commits."
+          "description": "One higher than the event that was stored before. Changes at almost the same\ntime may be stored in another order than they happened."
         },
         "time": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "When it happened, by the clock of the server."
         },
         "type": {
           "$ref": "#/definitions/v1MachineEventType"
@@ -1302,6 +1303,11 @@
           "format": "uint64",
           "description": "Only for EVENTS_MISSING."
         },
+        "missingSince": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Only for EVENTS_MISSING: they happened between this and time."
+        },
         "clientAddress": {
           "type": "string",
           "description": "Where the connection came from that registered, authorized or logged out\nthe machine. Empty if there was none, for example on the command line, or\nif it is not known."
@@ -1310,7 +1316,7 @@
           "$ref": "#/definitions/v1MachineEventAddressSource"
         }
       },
-      "description": "MachineEvent is the state of a machine right after something happened to it.\nIt never has a key, only the ID of the pre-auth key."
+      "description": "MachineEvent is the state of a machine right after something happened to it.\nIt never has a key, only the ID of the pre-auth key. Events are stored in the\nbackground, so that no machine waits for them. The log says if events may be\nmissing, but it doesn't promise to notice every loss."
     },
     "v1MachineEventAddressSource": {
       "type": "string",
@@ -1337,12 +1343,13 @@
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Empty if the key was deleted before the event was stored. Then nothing but\nthe ID is known."
         },
         "machines": {
           "type": "integer",
           "format": "int64",
-          "description": "How many machines there are with this key, including this one."
+          "description": "How many machines there were with this key, including this one. 0: not known.\nIt is not counted any more, because the number could be wrong by the time\nthe event is stored."
         }
       },
       "description": "MachineEventKey describes the pre-auth key that let the machine in."
@@ -1385,7 +1392,7 @@
         "MACHINE_EVENT_TYPE_EVENTS_MISSING"
       ],
       "default": "MACHINE_EVENT_TYPE_UNSPECIFIED",
-      "description": " - MACHINE_EVENT_TYPE_REGISTERED: A new machine was registered.\n - MACHINE_EVENT_TYPE_REAUTHORIZED: A known machine was authorized again.\n - MACHINE_EVENT_TYPE_LOGGED_OUT: The client logged out.\n - MACHINE_EVENT_TYPE_EXPIRED: The expiry time of the machine has passed.\n - MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST: The machine was expired through the API or the command line.\n - MACHINE_EVENT_TYPE_DELETED: The machine was deleted through the API or the command line.\n - MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED: An ephemeral machine was removed after its logout or after it had been\ninactive for too long.\n - MACHINE_EVENT_TYPE_MOVED: The machine was moved to another user.\n - MACHINE_EVENT_TYPE_EVENTS_MISSING: Something happened before this that is not in the log. missing says how\nmany events could not be stored. It is 0 if nobody knows, because nobody kept\nthe log for a while: a server without it may have been running."
+      "description": " - MACHINE_EVENT_TYPE_REGISTERED: A new machine was registered.\n - MACHINE_EVENT_TYPE_REAUTHORIZED: A known machine was authorized again.\n - MACHINE_EVENT_TYPE_LOGGED_OUT: The client logged out.\n - MACHINE_EVENT_TYPE_EXPIRED: The expiry time of the machine has passed.\n - MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST: The machine was expired through the API or the command line.\n - MACHINE_EVENT_TYPE_DELETED: The machine was deleted through the API or the command line.\n - MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED: An ephemeral machine was removed after its logout or after it had been\ninactive for too long.\n - MACHINE_EVENT_TYPE_MOVED: The machine was moved to another user.\n - MACHINE_EVENT_TYPE_EVENTS_MISSING: Something happened before this that is not in the log. missing says how\nmany events could not be stored. It is 0 if nobody knows whether there were\nany: a server ended without storing everything, or nobody kept the log for\na while."
     },
     "v1MoveMachineResponse": {
       "type": "object",

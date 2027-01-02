@@ -309,7 +309,7 @@ func TestLogFromBeforeGetsTheAddress(t *testing.T) {
 		require.NoError(t, app.db.Exec("ALTER TABLE machine_events DROP COLUMN "+column).Error)
 	}
 
-	require.NoError(t, app.initMachineEvents())
+	require.NoError(t, app.initMachineEvents(app.db))
 	join(t, app, "after", key)
 
 	// What a server of the version before writes.

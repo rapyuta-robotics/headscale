@@ -29,8 +29,9 @@ enum MachineEventType {
     MACHINE_EVENT_TYPE_ROUTE_DISABLED     = 12;
     MACHINE_EVENT_TYPE_ROUTE_DELETED      = 13;
     // Something happened before this that is not in the log. missing says how
-    // many events could not be stored. It is 0 if nobody knows, because nobody kept
-    // the log for a while: a server without it may have been running.
+    // many events could not be stored. It is 0 if nobody knows whether there were
+    // any: a server ended without storing everything, or nobody kept the log for
+    // a while.
     MACHINE_EVENT_TYPE_EVENTS_MISSING     = 14;
 }
 
@@ -44,10 +45,14 @@ enum MachineEventAddressSource {
 }
 
 // MachineEvent is the state of a machine right after something happened to it.
-// It never has a key, only the ID of the pre-auth key.
+// It never has a key, only the ID of the pre-auth key. Events are stored in the
+// background, so that no machine waits for them. The log says if events may be
+// missing, but it doesn't promise to notice every loss.
 message MachineEvent {
-    // One higher than the event before, in the order of the commits.
+    // One higher than the event that was stored before. Changes at almost the same
+    // time may be stored in another order than they happened.
     uint64                    sequence           = 1;
+    // When it happened, by the clock of the server.
     google.protobuf.Timestamp time               = 2;
     MachineEventType          type               = 3;
     uint64                    machine_id         = 4;
@@ -71,6 +76,8 @@ message MachineEvent {
     bool                      route_enabled      = 17;
     // Only for EVENTS_MISSING.
     uint64                    missing            = 18;
+    // Only for EVENTS_MISSING: they happened between this and time.
+    google.protobuf.Timestamp missing_since      = 21;
     // Where the connection came from that registered, authorized or logged out
     // the machine. Empty if there was none, for example on the command line, or
     // if it is not known.
@@ -83,8 +90,12 @@ message MachineEventKey {
     uint64                    id         = 1;
     bool                      reusable   = 2;
     bool                      ephemeral  = 3;
+    // Empty if the key was deleted before the event was stored. Then nothing but
+    // the ID is known.
     google.protobuf.Timestamp created_at = 4;
-    // How many machines there are with this key, including this one.
+    // How many machines there were with this key, including this one. 0: not known.
+    // It is not counted any more, because the number could be wrong by the time
+    // the event is stored.
     uint32                    machines   = 5;
 }
 

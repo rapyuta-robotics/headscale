@@ -621,7 +621,7 @@ func (h *Headscale) Serve() error {
 	go h.failoverSubnetRoutes(updateInterval)
 
 	if h.machineEvents != nil {
-		go h.maintainMachineEvents()
+		go h.keepMachineEvents()
 	}
 
 	if zl.GlobalLevel() == zl.TraceLevel {
@@ -880,6 +880,8 @@ func (h *Headscale) Serve() error {
 
 				// Stop listening (and unlink the socket if unix type):
 				socketListener.Close()
+
+				h.machineEvents.finish()
 
 				// Close db connections
 				db, err := h.db.DB()

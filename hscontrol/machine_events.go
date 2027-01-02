@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sync"
@@ -24,14 +26,27 @@ import (
 const (
 	machineEventLogRow = 1
 
-	// machineEventsLockTimeout limits how long a change waits for its turn.
-	machineEventsLockTimeout = "2s"
+	// Changes whose events are not stored yet. If there are more, their events
+	// are dropped and counted.
+	machineEventsQueue = 1000
+	machineEventsBatch = 50
+	// The log has its own few connections, so it can't use up the others.
+	machineEventsConnections = 3
+	machineEventsTimeout     = 5 * time.Second
+	machineEventsOpenTimeout = time.Minute
+	machineEventsRetry       = time.Second
+	// After this time, events that can't be stored are given up and counted.
+	machineEventsGiveUp = 30 * time.Second
+	// How long a graceful stop waits for the rest.
+	machineEventsStop = 2 * time.Second
 
 	machineEventsPage = 200
 	// machineEventsInterval is the time between two signs of life in a stream,
 	// and between two rounds of maintenance.
 	machineEventsInterval = 15 * time.Second
 	machineEventsCleanup  = time.Hour
+	// Removed in one transaction.
+	machineEventsCleanupPage = 5000
 	// After this time a client has to connect and authenticate again.
 	machineEventsMaxStream = time.Hour
 
@@ -44,36 +59,43 @@ const (
 	machineEventsExpiryGrace  = 10 * time.Second
 )
 
-var errMachineEventLogGone = errors.New("the log of machine events has no state")
+var errMachineEventsPanic = errors.New("the log of machine events panicked")
 
 // MachineEventLog is the one row that describes the log.
 type MachineEventLog struct {
 	ID    uint   `gorm:"primaryKey;autoIncrement:false"`
 	LogID string `gorm:"not null"`
 	// Newest is counted here and not by a sequence of the database. Whoever
-	// counts holds the row until the commit, so the order of the events is the
-	// order of the commits. Otherwise a reader could see event 8 and go on from
+	// counts holds the row until the commit, so the numbers become visible in
+	// their order. Otherwise a reader could see event 8 and go on from
 	// there before event 7 is committed.
 	Newest  uint64 `gorm:"not null"`
 	Removed uint64 `gorm:"not null"`
 	AliveAt time.Time
 }
 
-// MachineEventGap stands for events that could not be stored. It is written in
-// the transaction of their change, so a restart doesn't forget it, and becomes
-// an entry of the log soon after.
-type MachineEventGap struct {
-	ID        uint64 `gorm:"primaryKey"`
-	CreatedAt time.Time
-	Missing   uint64
+// MachineEventWriter is a server that writes to the log. It removes its row when
+// it stops and everything is stored. A row that is left behind means that events
+// after CompleteUntil may be missing.
+type MachineEventWriter struct {
+	ID            string `gorm:"primaryKey"`
+	AliveAt       time.Time
+	CompleteUntil time.Time
 }
 
 // MachineEvent is a row of the append-only log of what happened to machines. It
 // has no foreign keys, because it outlives the machine, and never a key.
+//
+// ID is the order in which the events were stored. That is mostly, but not
+// always, the order in which they happened: see OccurredAt.
 type MachineEvent struct {
-	ID        uint64    `gorm:"primaryKey;autoIncrement:false"`
-	CreatedAt time.Time `gorm:"index"`
-	Type      int32
+	ID         uint64    `gorm:"primaryKey;autoIncrement:false"`
+	CreatedAt  time.Time `gorm:"index"`
+	OccurredAt *time.Time
+	// Key is the same if an event is stored again. It has nothing to do with a
+	// pre-auth key. Events from an older version have none.
+	Key  *string `gorm:"uniqueIndex"`
+	Type int32
 
 	MachineID        uint64 `gorm:"index"`
 	MachineCreatedAt *time.Time
@@ -91,42 +113,70 @@ type MachineEvent struct {
 	AuthKeyID        uint64
 	AuthKeyReusable  bool
 	AuthKeyEphemeral bool
+	// Empty if the key was gone before the event was stored.
 	AuthKeyCreatedAt *time.Time
-	AuthKeyMachines  uint32
 
 	Route        string
 	RouteEnabled bool
 
-	Missing uint64
+	Missing      uint64
+	MissingSince *time.Time
 
 	// Only if a connection of the machine caused the event.
 	ClientAddress       string
 	ClientAddressSource int32
 }
 
-// machineEventLog wakes the subscribers. missing counts the events for which not
-// even a gap could be stored.
-// The events themselves are only in the database, so a subscriber that is slow
-// or dead holds nothing up.
+// machineEventLog takes the events of a change without waiting. One goroutine
+// stores them. Subscribers read them from the database, so one that is slow or
+// dead holds nothing up.
 type machineEventLog struct {
 	config      MachineEventsConfig
 	subscribers chan struct{}
-	missing     atomic.Uint64
+
+	// writer is the ID of this process in the log.
+	writer  string
+	started time.Time
+	// db is nil until the log is ready.
+	db    atomic.Pointer[gorm.DB]
+	queue chan []MachineEvent
+	// open is the number of changes whose events are not stored yet, including
+	// those that are only just happening.
+	open atomic.Int64
 
 	done     chan struct{}
 	doneOnce sync.Once
+	stop     chan struct{}
+	stopOnce sync.Once
+	stopped  chan struct{}
 
 	mu   sync.Mutex
 	wake chan struct{}
+	// The events that were dropped and are not in the log yet.
+	missing      uint64
+	missingSince time.Time
 }
 
 func newMachineEventLog(config MachineEventsConfig) *machineEventLog {
 	return &machineEventLog{
 		config:      config,
 		subscribers: make(chan struct{}, max(config.MaxSubscribers, 1)),
+		writer:      randomID(),
+		started:     time.Now().UTC(),
+		queue:       make(chan []MachineEvent, machineEventsQueue),
 		done:        make(chan struct{}),
+		stop:        make(chan struct{}),
+		stopped:     make(chan struct{}),
 		wake:        make(chan struct{}),
 	}
+}
+
+// randomID can't fail: without random numbers, the program ends.
+func randomID() string {
+	id := make([]byte, 16)
+	_, _ = rand.Read(id)
+
+	return hex.EncodeToString(id)
 }
 
 // close ends all streams. Without it, a graceful stop would wait for them.
@@ -134,6 +184,86 @@ func (l *machineEventLog) close() {
 	if l != nil {
 		l.doneOnce.Do(func() { close(l.done) })
 	}
+}
+
+// finish stores what is left, but only for a moment. Call it when nothing changes
+// any more and before the database is closed.
+func (l *machineEventLog) finish() {
+	if l == nil {
+		return
+	}
+
+	l.stopOnce.Do(func() { close(l.stop) })
+
+	select {
+	case <-l.stopped:
+	case <-time.After(machineEventsStop + machineEventsStop/2):
+		log.Error().Msg("Machine events were not stored in time")
+	}
+}
+
+// offer hands over the events of a change. It never waits.
+func (l *machineEventLog) offer(events []*MachineEvent) {
+	stored := false
+
+	defer func() {
+		if reason := recover(); reason != nil {
+			log.Error().Interface("reason", reason).Msg("Handing over machine events panicked")
+		}
+
+		if !stored {
+			l.lose(len(events))
+			l.open.Add(-1)
+		}
+	}()
+
+	now, values := time.Now().UTC(), make([]MachineEvent, len(events))
+	for i, event := range events {
+		event.OccurredAt = &now
+		key := event.key()
+		event.Key = &key
+		event.IPAddresses, event.ForcedTags = slices.Clone(event.IPAddresses), slices.Clone(event.ForcedTags)
+		values[i] = *event
+	}
+
+	select {
+	case l.queue <- values:
+		stored = true
+	default:
+	}
+}
+
+// lose counts events that will not be stored.
+func (l *machineEventLog) lose(events int) {
+	if events == 0 {
+		return
+	}
+
+	machineEventsFailed.Add(float64(events))
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.missing == 0 {
+		l.missingSince = time.Now().UTC()
+	}
+
+	l.missing += uint64(events)
+}
+
+// takeMissing returns the event for what was lost, or nil.
+func (l *machineEventLog) takeMissing() *MachineEvent {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.missing == 0 {
+		return nil
+	}
+
+	event := missingEvent(l.missing, l.missingSince, time.Now())
+	l.missing = 0
+
+	return event
 }
 
 func (l *machineEventLog) notify() {
@@ -152,49 +282,60 @@ func (l *machineEventLog) next() <-chan struct{} {
 }
 
 // initMachineEvents makes the tables. An older version ignores them.
-func (h *Headscale) initMachineEvents() error {
-	if err := h.db.AutoMigrate(&MachineEventLog{}, &MachineEvent{}, &MachineEventGap{}); err != nil {
+func (h *Headscale) initMachineEvents(db *gorm.DB) error {
+	if err := db.AutoMigrate(&MachineEventLog{}, &MachineEvent{}, &MachineEventWriter{}); err != nil {
 		return err
 	}
 
-	id := make([]byte, 16)
-	if _, err := rand.Read(id); err != nil {
-		return err
-	}
-
-	created := h.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&MachineEventLog{
-		ID: machineEventLogRow, LogID: hex.EncodeToString(id), AliveAt: time.Now().UTC(),
+	created := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&MachineEventLog{
+		ID: machineEventLogRow, LogID: randomID(), AliveAt: time.Now().UTC(),
 	})
-	if created.Error != nil || created.RowsAffected > 0 {
+	if created.Error != nil {
 		return created.Error
 	}
 
-	return h.recordSilence()
-}
-
-// recordSilence notes a gap in the log if nobody kept it for a while. An older
-// version may have been running: nobody can tell, so the log says it. If that
-// was shorter than machineEventsSilence, it is not noticed.
-func (h *Headscale) recordSilence() error {
-	return h.db.Transaction(func(tx *gorm.DB) error {
+	// Nobody kept the log for a while. An older version may have been running:
+	// nobody can tell, so the log says it.
+	return db.Transaction(func(tx *gorm.DB) error {
 		state, err := machineEventState(tx)
 		if err != nil {
 			return err
 		}
 
-		if time.Since(state.AliveAt) > machineEventsSilence {
-			if err := h.appendMachineEvents(tx, []*MachineEvent{missingEvent(0)}); err != nil {
+		if now := time.Now(); now.Sub(state.AliveAt) > machineEventsSilence {
+			if _, err := h.appendMachineEvents(tx, missingEvent(0, state.AliveAt, now)); err != nil {
 				return err
 			}
 		}
 
-		return signOfLife(tx)
+		return h.signOfLife(tx)
 	})
 }
 
-func signOfLife(tx *gorm.DB) error {
-	return tx.Model(&MachineEventLog{}).Where("id = ?", machineEventLogRow).
-		Update("alive_at", time.Now().UTC()).Error
+// signOfLife notes that this server keeps the log, and up to when everything is
+// stored.
+func (h *Headscale) signOfLife(tx *gorm.DB) error {
+	l := h.machineEvents
+	// Taken first: a change that begins after this is later than now.
+	now := time.Now().UTC()
+	writer := &MachineEventWriter{ID: l.writer, AliveAt: now, CompleteUntil: l.started}
+	update := []string{"alive_at"}
+
+	l.mu.Lock()
+	if l.open.Load() == 0 && l.missing == 0 {
+		writer.CompleteUntil = now
+
+		update = append(update, "complete_until")
+	}
+	l.mu.Unlock()
+
+	if err := tx.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns(update),
+	}).Create(writer).Error; err != nil {
+		return err
+	}
+
+	return tx.Model(&MachineEventLog{}).Where("id = ?", machineEventLogRow).Update("alive_at", now).Error
 }
 
 func machineEventState(tx *gorm.DB) (*MachineEventLog, error) {
@@ -203,11 +344,32 @@ func machineEventState(tx *gorm.DB) (*MachineEventLog, error) {
 	return &state, tx.First(&state, machineEventLogRow).Error
 }
 
-func missingEvent(missing uint64) *MachineEvent {
+// missingEvent says that events between two times are missing, or may be if
+// missing is 0.
+func missingEvent(missing uint64, since, until time.Time) *MachineEvent {
+	key := randomID()
+	since, until = since.UTC(), until.UTC()
+
 	return &MachineEvent{
-		Type:    int32(v1.MachineEventType_MACHINE_EVENT_TYPE_EVENTS_MISSING),
-		Missing: missing,
+		Type: int32(v1.MachineEventType_MACHINE_EVENT_TYPE_EVENTS_MISSING), Key: &key,
+		Missing: missing, MissingSince: &since, OccurredAt: &until,
 	}
+}
+
+// key names an event. The end of a machine's authorization is the same event for
+// everyone who notices it, so its name comes from the machine and the expiry. The
+// database has microseconds.
+func (event *MachineEvent) key() string {
+	switch event.eventType() {
+	case v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED,
+		v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST,
+		v1.MachineEventType_MACHINE_EVENT_TYPE_LOGGED_OUT:
+		if event.Expiry != nil {
+			return fmt.Sprintf("end-%d-%d", event.MachineID, event.Expiry.UnixMicro())
+		}
+	}
+
+	return randomID()
 }
 
 func newMachineEvent(what v1.MachineEventType, machine *Machine) *MachineEvent {
@@ -227,6 +389,10 @@ func newMachineEvent(what v1.MachineEventType, machine *Machine) *MachineEvent {
 	if !machine.CreatedAt.IsZero() {
 		created := machine.CreatedAt
 		event.MachineCreatedAt = &created
+	}
+
+	if key := machine.AuthKey; key != nil && key.ID == event.AuthKeyID {
+		event.setAuthKey(key)
 	}
 
 	if machine.Expiry != nil && !machine.Expiry.IsZero() {
@@ -264,8 +430,8 @@ func (event *MachineEvent) from(client clientAddress) *MachineEvent {
 
 // saveMachine saves machine together with its event.
 func (h *Headscale) saveMachine(machine *Machine, event *MachineEvent) error {
-	return h.recordMachineEvents(func(tx *gorm.DB) ([]*MachineEvent, error) {
-		if err := tx.Save(machine).Error; err != nil {
+	return h.recordMachineEvents(func() ([]*MachineEvent, error) {
+		if err := h.db.Save(machine).Error; err != nil {
 			return nil, err
 		}
 
@@ -282,8 +448,8 @@ func (h *Headscale) saveMachine(machine *Machine, event *MachineEvent) error {
 
 // removeMachine deletes machine together with its event.
 func (h *Headscale) removeMachine(machine *Machine, why v1.MachineEventType) error {
-	return h.recordMachineEvents(func(tx *gorm.DB) ([]*MachineEvent, error) {
-		result := tx.Unscoped().Delete(machine)
+	return h.recordMachineEvents(func() ([]*MachineEvent, error) {
+		result := h.db.Unscoped().Delete(machine)
 		if result.Error != nil || result.RowsAffected == 0 {
 			return nil, result.Error
 		}
@@ -297,8 +463,8 @@ func (h *Headscale) removeMachine(machine *Machine, why v1.MachineEventType) err
 
 // saveRoute saves a route of machine together with its event.
 func (h *Headscale) saveRoute(route *Route, machine *Machine, what v1.MachineEventType) error {
-	return h.recordMachineEvents(func(tx *gorm.DB) ([]*MachineEvent, error) {
-		if err := tx.Save(route).Error; err != nil {
+	return h.recordMachineEvents(func() ([]*MachineEvent, error) {
+		if err := h.db.Save(route).Error; err != nil {
 			return nil, err
 		}
 
@@ -307,8 +473,8 @@ func (h *Headscale) saveRoute(route *Route, machine *Machine, what v1.MachineEve
 }
 
 func (h *Headscale) deleteRoutes(routes ...Route) error {
-	return h.recordMachineEvents(func(tx *gorm.DB) ([]*MachineEvent, error) {
-		if err := tx.Unscoped().Delete(&routes).Error; err != nil {
+	return h.recordMachineEvents(func() ([]*MachineEvent, error) {
+		if err := h.db.Unscoped().Delete(&routes).Error; err != nil {
 			return nil, err
 		}
 
@@ -332,174 +498,291 @@ func newRouteEvent(what v1.MachineEventType, route *Route, machine *Machine) *Ma
 	return event
 }
 
-// recordMachineEvents runs change and stores its events in one transaction.
-// change must only use the database that it gets.
+// recordMachineEvents makes a change and hands over its events after the commit. A
+// log must never keep a machine out or hold it up: the change does nothing more
+// than without the log, and its events are stored in the background.
 //
-// It fails open: if the events can't be stored, the change still counts, because
-// a log must never keep a machine out. What is missing is stored as a gap in the
-// same transaction. If that fails as well, it is only counted in memory, and a
-// crash before the next round of maintenance forgets it.
-func (h *Headscale) recordMachineEvents(
-	change func(tx *gorm.DB) ([]*MachineEvent, error),
-) error {
-	if h.machineEvents == nil {
-		_, err := change(h.db)
+// So a crash between the two loses events. The log then says that some may be
+// missing, see MachineEventWriter. It doesn't promise to be complete.
+func (h *Headscale) recordMachineEvents(change func() ([]*MachineEvent, error)) error {
+	l := h.machineEvents
+	if l == nil {
+		_, err := change()
 
 		return err
 	}
 
-	var (
-		events     []*MachineEvent
-		failed     error
-		gapMissing bool
-	)
+	handedOver := false
 
-	err := h.db.Transaction(func(tx *gorm.DB) error {
-		var err error
-		if events, err = change(tx); err != nil || len(events) == 0 {
-			return err
+	l.open.Add(1)
+
+	defer func() {
+		if !handedOver {
+			l.open.Add(-1)
 		}
+	}()
 
-		// The inner transaction is a savepoint: undoing it keeps the change.
-		failed = tx.Transaction(func(tx *gorm.DB) error {
-			return h.appendMachineEvents(tx, events)
-		})
-		if failed != nil {
-			gapMissing = tx.Transaction(func(tx *gorm.DB) error {
-				return tx.Create(&MachineEventGap{Missing: uint64(len(events))}).Error
-			}) != nil
-		}
-
-		return nil
-	})
+	events, err := change()
 	if err != nil || len(events) == 0 {
 		return err
 	}
 
-	if failed != nil {
-		if gapMissing {
-			h.machineEvents.missing.Add(uint64(len(events)))
-		}
+	handedOver = true
 
-		machineEventsFailed.Add(float64(len(events)))
-		log.Error().Err(failed).Int("events", len(events)).Msg("Failed to store machine events")
-
-		return nil
-	}
-
-	for _, event := range events {
-		// An expiry that was known already has no number.
-		if event.ID == 0 {
-			continue
-		}
-
-		machineEventsStored.WithLabelValues(event.eventType().String()).Inc()
-	}
-
-	h.machineEvents.notify()
+	l.offer(events)
 
 	return nil
 }
 
-func (h *Headscale) appendMachineEvents(tx *gorm.DB, events []*MachineEvent) error {
-	for _, event := range events {
-		if err := event.complete(tx); err != nil {
-			return err
+// keepMachineEvents stores the events and looks after the log until finish is
+// called.
+func (h *Headscale) keepMachineEvents() {
+	l := h.machineEvents
+	defer close(l.stopped)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		select {
+		case <-l.stop:
+			time.AfterFunc(machineEventsStop, cancel)
+		case <-ctx.Done():
+		}
+	}()
+
+	for l.try(ctx, machineEventsOpenTimeout, "Failed to open the log of machine events", h.openMachineEvents) != nil {
+		if !l.pause(machineEventsRetry) {
+			return
 		}
 	}
+
+	defer func() {
+		if db, err := l.db.Load().DB(); err == nil && h.dbType == Postgres {
+			db.Close()
+		}
+	}()
+
+	ticker := time.NewTicker(machineEventsInterval)
+	defer ticker.Stop()
+
+	var cleaned time.Time
+
+	h.maintainMachineEvents(ctx, &cleaned)
+
+	for {
+		select {
+		case events := <-l.queue:
+			h.storeMachineEvents(ctx, events)
+		case <-ticker.C:
+			h.maintainMachineEvents(ctx, &cleaned)
+		case <-l.stop:
+			h.storeTheRest(ctx)
+
+			return
+		}
+	}
+}
+
+// openMachineEvents gives the log its own connections. SQLite has only one for
+// everything.
+func (h *Headscale) openMachineEvents(ctx context.Context) error {
+	db := h.db
 
 	if h.dbType == Postgres {
-		if err := tx.Exec("SET LOCAL lock_timeout = '" + machineEventsLockTimeout + "'").Error; err != nil {
+		var err error
+		if db, err = h.openDB(); err != nil {
 			return err
 		}
+
+		pool, err := db.DB()
+		if err != nil {
+			return err
+		}
+
+		pool.SetMaxOpenConns(machineEventsConnections)
+		pool.SetMaxIdleConns(machineEventsConnections)
+
+		defer func() {
+			if h.machineEvents.db.Load() == nil {
+				pool.Close()
+			}
+		}()
 	}
 
-	events, err := h.withoutKnownExpiries(tx, events)
-	if err != nil || len(events) == 0 {
+	if err := h.initMachineEvents(db.WithContext(ctx)); err != nil {
 		return err
 	}
 
-	// The row stays locked until the commit, so this has to be the last thing
-	// that can wait.
-	var state []MachineEventLog
+	h.machineEvents.db.Store(db)
 
-	counted := tx.Model(&state).Clauses(clause.Returning{}).Where("id = ?", machineEventLogRow).
-		Update("newest", gorm.Expr("newest + ?", len(events)))
-	if counted.Error != nil {
-		return counted.Error
-	}
-
-	if len(state) != 1 {
-		return errMachineEventLogGone
-	}
-
-	now := time.Now().UTC()
-	for i, event := range events {
-		event.ID, event.CreatedAt = state[0].Newest-uint64(len(events)-1-i), now
-	}
-
-	return tx.Create(&events).Error
+	return nil
 }
 
-// withoutKnownExpiries leaves out expiries that are in the log already. During a
-// rolling update, two servers look for expired machines, and each of them finds
-// the same ones. The lock makes the second one wait and see the first one's
-// event.
-func (h *Headscale) withoutKnownExpiries(tx *gorm.DB, events []*MachineEvent) ([]*MachineEvent, error) {
-	expired := v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED
-	if !slices.ContainsFunc(events, func(e *MachineEvent) bool { return e.eventType() == expired }) {
-		return events, nil
+// try runs work with a limit of time. Even a panic doesn't get further than this.
+func (l *machineEventLog) try(
+	ctx context.Context,
+	limit time.Duration,
+	problem string,
+	work func(ctx context.Context) error,
+) (err error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+
+	defer func() {
+		if reason := recover(); reason != nil {
+			err = fmt.Errorf("%w: %v", errMachineEventsPanic, reason)
+		}
+
+		if err != nil {
+			log.Error().Err(err).Msg(problem)
+		}
+	}()
+
+	return work(ctx)
+}
+
+// pause returns false if the log is stopping.
+func (l *machineEventLog) pause(d time.Duration) bool {
+	select {
+	case <-l.stop:
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// storeMachineEvents stores the events of a change, and of others that wait. It
+// tries again for a while.
+func (h *Headscale) storeMachineEvents(ctx context.Context, first []MachineEvent) {
+	l := h.machineEvents
+	changes := int64(1)
+
+	var events []*MachineEvent
+
+	add := func(change []MachineEvent) {
+		for i := range change {
+			events = append(events, &change[i])
+		}
+	}
+	add(first)
+
+	for more := true; more && changes < machineEventsBatch; {
+		select {
+		case change := <-l.queue:
+			add(change)
+
+			changes++
+		default:
+			more = false
+		}
 	}
 
-	if h.dbType == Postgres {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			First(&MachineEventLog{}, machineEventLogRow).Error; err != nil {
+	defer func() { l.open.Add(-changes) }()
+
+	start := time.Now()
+
+	for h.appendAndNotify(ctx, events...) != nil {
+		if time.Since(start) >= machineEventsGiveUp || !l.pause(machineEventsRetry) {
+			l.lose(len(events))
+
+			return
+		}
+	}
+}
+
+func (h *Headscale) appendAndNotify(ctx context.Context, events ...*MachineEvent) error {
+	l := h.machineEvents
+
+	return l.try(ctx, machineEventsTimeout, "Failed to store machine events", func(ctx context.Context) error {
+		var stored []*MachineEvent
+
+		if err := l.db.Load().WithContext(ctx).Transaction(func(tx *gorm.DB) (err error) {
+			stored, err = h.appendMachineEvents(tx, events...)
+
+			return err
+		}); err != nil {
+			return err
+		}
+
+		for _, event := range stored {
+			machineEventsStored.WithLabelValues(event.eventType().String()).Inc()
+		}
+
+		if len(stored) > 0 {
+			l.notify()
+		}
+
+		return nil
+	})
+}
+
+// appendMachineEvents returns the events that were not in the log already.
+func (h *Headscale) appendMachineEvents(tx *gorm.DB, events ...*MachineEvent) ([]*MachineEvent, error) {
+	for _, event := range events {
+		if err := event.complete(tx); err != nil {
 			return nil, err
 		}
 	}
 
-	var unknown []*MachineEvent
+	locked := tx
+	if h.dbType == Postgres {
+		locked = tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+
+	// Nobody else counts until the commit.
+	state, err := machineEventState(locked)
+	if err != nil {
+		return nil, err
+	}
+
+	var stored []*MachineEvent
 
 	for _, event := range events {
-		if event.eventType() == expired {
-			known, err := machineHasEnded(tx, event.MachineID)
-			if err != nil {
-				return nil, err
-			}
+		event.ID, event.CreatedAt = state.Newest+1, time.Now().UTC()
 
-			if known {
-				continue
-			}
+		created := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "key"}}, DoNothing: true,
+		}).Create(event)
+		if created.Error != nil {
+			return nil, created.Error
 		}
 
-		unknown = append(unknown, event)
+		if created.RowsAffected > 0 {
+			state.Newest++
+
+			stored = append(stored, event)
+		}
 	}
 
-	return unknown, nil
+	return stored, tx.Model(&MachineEventLog{}).Where("id = ?", machineEventLogRow).
+		Update("newest", state.Newest).Error
 }
 
-// machineHasEnded says if the log has an expiry or a logout of the machine, and
-// no authorization after it.
-func machineHasEnded(tx *gorm.DB, machineID uint64) (bool, error) {
-	ends := []int32{
-		int32(v1.MachineEventType_MACHINE_EVENT_TYPE_LOGGED_OUT),
-		int32(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED),
-		int32(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST),
+// storeTheRest is the end of a graceful stop.
+func (h *Headscale) storeTheRest(ctx context.Context) {
+	l := h.machineEvents
+
+	for more := true; more; {
+		select {
+		case events := <-l.queue:
+			h.storeMachineEvents(ctx, events)
+		default:
+			more = false
+		}
 	}
 
-	var last []MachineEvent
+	if h.recordMissingMachineEvents(ctx) != nil || l.open.Load() != 0 {
+		return
+	}
 
-	err := tx.Select("id", "type").
-		Where("machine_id = ? AND type IN ?", machineID, append([]int32{
-			int32(v1.MachineEventType_MACHINE_EVENT_TYPE_REGISTERED),
-			int32(v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED),
-		}, ends...)).
-		Order("id DESC").Limit(1).Find(&last).Error
-
-	return len(last) > 0 && slices.Contains(ends, last[0].Type), err
+	_ = l.try(ctx, machineEventsTimeout, "Failed to sign off from the log of machine events", func(ctx context.Context) error {
+		return l.db.Load().WithContext(ctx).Delete(&MachineEventWriter{ID: l.writer}).Error
+	})
 }
 
-// complete adds what the machine itself doesn't have.
+// complete adds what the machine itself doesn't have. It reads only what never
+// changes. What is gone by now stays unknown.
 func (event *MachineEvent) complete(tx *gorm.DB) error {
 	if event.UserName == "" && event.UserID != 0 {
 		var user User
@@ -510,7 +793,7 @@ func (event *MachineEvent) complete(tx *gorm.DB) error {
 		event.UserName = user.Name
 	}
 
-	if event.AuthKeyID == 0 {
+	if event.AuthKeyID == 0 || event.AuthKeyCreatedAt != nil {
 		return nil
 	}
 
@@ -521,19 +804,18 @@ func (event *MachineEvent) complete(tx *gorm.DB) error {
 		return err
 	}
 
-	event.AuthKeyReusable, event.AuthKeyEphemeral = key.Reusable, key.Ephemeral
-	event.AuthKeyCreatedAt = key.CreatedAt
-
-	var others int64
-	if err := tx.Model(&Machine{}).
-		Where("auth_key_id = ? AND id <> ?", event.AuthKeyID, event.MachineID).
-		Count(&others).Error; err != nil {
-		return err
-	}
-
-	event.AuthKeyMachines = uint32(others) + 1
+	event.setAuthKey(&key)
 
 	return nil
+}
+
+func (event *MachineEvent) setAuthKey(key *PreAuthKey) {
+	event.AuthKeyReusable, event.AuthKeyEphemeral = key.Reusable, key.Ephemeral
+
+	if key.CreatedAt != nil {
+		created := *key.CreatedAt
+		event.AuthKeyCreatedAt = &created
+	}
 }
 
 func (event *MachineEvent) eventType() v1.MachineEventType {
@@ -541,9 +823,14 @@ func (event *MachineEvent) eventType() v1.MachineEventType {
 }
 
 func (event *MachineEvent) toProto() *v1.MachineEvent {
+	occurred := event.OccurredAt
+	if occurred == nil {
+		occurred = &event.CreatedAt
+	}
+
 	protoEvent := &v1.MachineEvent{
 		Sequence:         event.ID,
-		Time:             timestamppb.New(event.CreatedAt),
+		Time:             timestamppb.New(*occurred),
 		Type:             event.eventType(),
 		MachineId:        event.MachineID,
 		MachineCreatedAt: toTimestamp(event.MachineCreatedAt),
@@ -559,6 +846,7 @@ func (event *MachineEvent) toProto() *v1.MachineEvent {
 		Route:            event.Route,
 		RouteEnabled:     event.RouteEnabled,
 		Missing:          event.Missing,
+		MissingSince:     toTimestamp(event.MissingSince),
 
 		ClientAddress:       event.ClientAddress,
 		ClientAddressSource: v1.MachineEventAddressSource(event.ClientAddressSource),
@@ -570,7 +858,6 @@ func (event *MachineEvent) toProto() *v1.MachineEvent {
 			Reusable:  event.AuthKeyReusable,
 			Ephemeral: event.AuthKeyEphemeral,
 			CreatedAt: toTimestamp(event.AuthKeyCreatedAt),
-			Machines:  event.AuthKeyMachines,
 		}
 	}
 
@@ -601,6 +888,10 @@ func (h *Headscale) watchMachineEvents(
 	events := h.machineEvents
 	if events == nil {
 		return status.Error(codes.FailedPrecondition, "machine events are not enabled")
+	}
+
+	if events.db.Load() == nil {
+		return status.Error(codes.Unavailable, "the log of machine events is not ready yet")
 	}
 
 	select {
@@ -684,7 +975,7 @@ func (h *Headscale) sendMachineEvents(
 		}
 
 		var page []MachineEvent
-		if err := h.db.WithContext(ctx).Where("id > ?", after).Order("id").
+		if err := h.machineEvents.db.Load().WithContext(ctx).Where("id > ?", after).Order("id").
 			Limit(machineEventsPage).Find(&page).Error; err != nil {
 			return after, machineEventReadError(err)
 		}
@@ -712,7 +1003,7 @@ func positionResponse(position *v1.MachineEventPosition) *v1.WatchMachineEventsR
 }
 
 func (h *Headscale) machineEventPosition(ctx context.Context) (*v1.MachineEventPosition, error) {
-	state, err := machineEventState(h.db.WithContext(ctx))
+	state, err := machineEventState(h.machineEvents.db.Load().WithContext(ctx))
 	if err != nil {
 		return nil, machineEventReadError(err)
 	}
@@ -733,130 +1024,157 @@ func machineEventReadError(err error) error {
 	return status.Error(codes.Unavailable, "machine events can't be read")
 }
 
-// maintainMachineEvents runs until the log is closed.
-func (h *Headscale) maintainMachineEvents() {
-	ticker := time.NewTicker(machineEventsInterval)
-	defer ticker.Stop()
+// maintainMachineEvents runs from time to time. If a part fails, the next round
+// does it.
+func (h *Headscale) maintainMachineEvents(ctx context.Context, cleaned *time.Time) {
+	l := h.machineEvents
 
-	var cleaned time.Time
-
-	for {
-		h.recordMissingMachineEvents()
-
-		if err := h.recordOverlookedExpiries(time.Now()); err != nil {
-			log.Error().Err(err).Msg("Failed to look for expired machines without an event")
-		}
-
-		if err := signOfLife(h.db); err != nil {
-			log.Error().Err(err).Msg("Failed to note that the log of machine events is kept")
-		}
-
-		if time.Since(cleaned) >= machineEventsCleanup {
-			if err := h.cleanUpMachineEvents(time.Now()); err != nil {
-				log.Error().Err(err).Msg("Failed to clean up machine events")
-			} else {
-				cleaned = time.Now()
-			}
-		}
-
-		select {
-		case <-h.machineEvents.done:
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-// recordMissingMachineEvents tells the subscribers how many events could not be
-// stored, as soon as storing works again.
-func (h *Headscale) recordMissingMachineEvents() {
-	inMemory := h.machineEvents.missing.Swap(0)
-	missing := inMemory
-
-	err := h.db.Transaction(func(tx *gorm.DB) error {
-		var gaps []MachineEventGap
-		if err := tx.Clauses(clause.Returning{}).Where("id > 0").Delete(&gaps).Error; err != nil {
-			return err
-		}
-
-		for i := range gaps {
-			missing += gaps[i].Missing
-		}
-
-		if missing == 0 {
-			return nil
-		}
-
-		return h.appendMachineEvents(tx, []*MachineEvent{missingEvent(missing)})
-	})
-	if err != nil {
-		h.machineEvents.missing.Add(inMemory)
-		log.Error().Err(err).Uint64("missing", missing).Msg("Machine events still can't be stored")
-
+	if h.recordMissingMachineEvents(ctx) != nil {
 		return
 	}
 
-	if missing > 0 {
-		h.machineEvents.notify()
+	_ = l.try(ctx, machineEventsTimeout, "Failed to note that the log of machine events is kept", h.signOfLifeAndDeath)
+
+	_ = l.try(ctx, machineEventsTimeout, "Failed to look for expired machines without an event", func(ctx context.Context) error {
+		return h.recordOverlookedExpiries(ctx, time.Now())
+	})
+
+	if time.Since(*cleaned) >= machineEventsCleanup {
+		_ = l.try(ctx, machineEventsTimeout, "Failed to clean up machine events", func(ctx context.Context) error {
+			more, err := h.cleanUpMachineEvents(ctx, time.Now())
+			if err == nil && !more {
+				*cleaned = time.Now()
+			}
+
+			return err
+		})
 	}
 }
 
-// recordOverlookedExpiries adds the event of machines whose expiry the expiry
-// worker did not handle. It skips a machine if its user had another change in
-// the meantime, or if headscale did not run at that time.
-func (h *Headscale) recordOverlookedExpiries(now time.Time) error {
-	now = now.UTC()
+// recordMissingMachineEvents tells the subscribers how many events were lost, as
+// soon as storing works again.
+func (h *Headscale) recordMissingMachineEvents(ctx context.Context) error {
+	event := h.machineEvents.takeMissing()
+	if event == nil {
+		return nil
+	}
 
-	var events []*MachineEvent
+	err := h.appendAndNotify(ctx, event)
+	if err != nil {
+		h.machineEvents.mu.Lock()
+		defer h.machineEvents.mu.Unlock()
 
-	err := h.db.Transaction(func(tx *gorm.DB) error {
-		var machines []Machine
-		if err := tx.Preload("User").
-			Where("expiry > ? AND expiry < ?",
-				now.Add(-machineEventsExpiryWindow), now.Add(-machineEventsExpiryGrace)).
-			Find(&machines).Error; err != nil {
+		h.machineEvents.missing += event.Missing
+		h.machineEvents.missingSince = *event.MissingSince
+	}
+
+	return err
+}
+
+// signOfLifeAndDeath also reports servers that ended without storing everything.
+func (h *Headscale) signOfLifeAndDeath(ctx context.Context) error {
+	reported := false
+
+	err := h.machineEvents.db.Load().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := h.signOfLife(tx); err != nil {
 			return err
 		}
 
-		for i := range machines {
-			// Only to leave the lock alone. It is checked again with the lock.
-			known, err := machineHasEnded(tx, machines[i].ID)
-			if err != nil {
+		var gone []MachineEventWriter
+		if err := tx.Clauses(clause.Returning{}).
+			Where("alive_at < ?", time.Now().UTC().Add(-machineEventsSilence)).Delete(&gone).Error; err != nil {
+			return err
+		}
+
+		for _, writer := range gone {
+			reported = true
+
+			// It may have worked until its next sign of life.
+			if _, err := h.appendMachineEvents(tx,
+				missingEvent(0, writer.CompleteUntil, writer.AliveAt.Add(machineEventsInterval))); err != nil {
 				return err
 			}
-
-			if !known {
-				events = append(events,
-					newMachineEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED, &machines[i]))
-			}
 		}
 
-		if len(events) == 0 {
-			return nil
-		}
-
-		return h.appendMachineEvents(tx, events)
+		return nil
 	})
-	if err == nil && len(events) > 0 {
+	if err == nil && reported {
 		h.machineEvents.notify()
 	}
 
 	return err
 }
 
-// cleanUpMachineEvents removes old events and notes how far.
-func (h *Headscale) cleanUpMachineEvents(now time.Time) error {
-	if h.machineEvents.config.Retention <= 0 {
-		return nil
+// recordOverlookedExpiries adds the event of machines whose expiry the expiry
+// worker did not handle. It skips a machine if its user had another change in
+// the meantime, or if headscale did not run at that time.
+func (h *Headscale) recordOverlookedExpiries(ctx context.Context, now time.Time) error {
+	now = now.UTC()
+	db := h.machineEvents.db.Load().WithContext(ctx)
+
+	var machines []Machine
+	if err := db.Preload("User").
+		Where("expiry > ? AND expiry < ?",
+			now.Add(-machineEventsExpiryWindow), now.Add(-machineEventsExpiryGrace)).
+		Find(&machines).Error; err != nil {
+		return err
 	}
 
-	cutoff := now.UTC().Add(-h.machineEvents.config.Retention)
+	for start := 0; start < len(machines); start += machineEventsBatch {
+		events := make(map[string]*MachineEvent)
 
-	return h.db.Transaction(func(tx *gorm.DB) error {
+		for i := start; i < min(start+machineEventsBatch, len(machines)); i++ {
+			event := newMachineEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED, &machines[i])
+			key := event.key()
+			event.Key, event.OccurredAt = &key, event.Expiry
+			events[key] = event
+		}
+
+		var known []string
+		if err := db.Model(&MachineEvent{}).Where("key IN ?", slices.Collect(maps.Keys(events))).
+			Pluck("key", &known).Error; err != nil {
+			return err
+		}
+
+		for _, key := range known {
+			delete(events, key)
+		}
+
+		if len(events) == 0 {
+			continue
+		}
+
+		if err := h.appendAndNotify(ctx, slices.Collect(maps.Values(events))...); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// cleanUpMachineEvents removes old events and notes how far. It returns true if
+// there are more.
+func (h *Headscale) cleanUpMachineEvents(ctx context.Context, now time.Time) (bool, error) {
+	if h.machineEvents.config.Retention <= 0 {
+		return false, nil
+	}
+
+	cutoff, more := now.UTC().Add(-h.machineEvents.config.Retention), false
+
+	err := h.machineEvents.db.Load().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		state, err := machineEventState(tx)
+		if err != nil {
+			return err
+		}
+
 		var last uint64
 		if err := tx.Model(&MachineEvent{}).Where("created_at < ?", cutoff).
-			Select("COALESCE(MAX(id), 0)").Scan(&last).Error; err != nil || last == 0 {
+			Select("COALESCE(MAX(id), 0)").Scan(&last).Error; err != nil || last <= state.Removed {
 			return err
+		}
+
+		if end := state.Removed + machineEventsCleanupPage; last > end {
+			last, more = end, true
 		}
 
 		if err := tx.Where("id <= ?", last).Delete(&MachineEvent{}).Error; err != nil {
@@ -866,4 +1184,6 @@ func (h *Headscale) cleanUpMachineEvents(now time.Time) error {
 		return tx.Model(&MachineEventLog{}).Where("id = ? AND removed < ?", machineEventLogRow, last).
 			Update("removed", last).Error
 	})
+
+	return more, err
 }

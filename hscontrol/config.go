@@ -190,7 +190,7 @@ func LoadConfig(path string, isFile bool) error {
 	viper.SetDefault("policy.mode", "file")
 
 	viper.SetDefault("machine_events.enabled", false)
-	viper.SetDefault("machine_events.retention", "720h")
+	viper.SetDefault("machine_events.retention", "168h")
 	viper.SetDefault("machine_events.max_subscribers", 4)
 
 	viper.SetDefault("tls_letsencrypt_cache_dir", "/var/www/.cache")
