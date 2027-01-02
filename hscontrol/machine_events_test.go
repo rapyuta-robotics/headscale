@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
 )
@@ -504,7 +506,7 @@ func TestStopWithoutAClient(t *testing.T) {
 	started := time.Now()
 
 	app.machineEvents.close()
-	app.machineEvents.end()
+	app.machineEvents.logRest()
 	assert.Less(t, time.Since(started), time.Second)
 	assert.Len(t, waiting(app), 1)
 }
@@ -783,4 +785,105 @@ func TestSteadyLoad(t *testing.T) {
 	assert.Equal(t, codes.Unavailable, status.Code(err), "before the deadline")
 	assert.Equal(t, 3, statuses)
 	assert.Empty(t, l.reader)
+}
+
+// A change that is under way when the server stops may come too late. Then there
+// is no clean end, and neither side waits for the other.
+func TestStopDuringAChange(t *testing.T) {
+	app := eventsApp(t, true)
+	conn, ctx := eventsServer(t, app)
+	client := follow(t, conn, ctx)
+	client.place()
+
+	begun, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+
+	go func() {
+		done <- app.recordMachineEvents(func() error {
+			close(begun)
+			<-release
+
+			return nil
+		}, anEvent)
+	}()
+
+	<-begun
+	app.machineEvents.close()
+
+	last := client.next().GetStatus()
+	require.NotNil(t, last)
+	assert.False(t, last.GetEnded())
+
+	_, err := client.stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	close(release)
+	require.NoError(t, <-done)
+	assert.Len(t, waiting(app), 1)
+}
+
+// After a clean end there is no other status, and no change that nobody hears of.
+func TestNothingAfterTheEnd(t *testing.T) {
+	app := eventsApp(t, true)
+	conn, ctx := eventsServer(t, app)
+	first, second := follow(t, conn, ctx), (*follower)(nil)
+	first.place()
+
+	second = follow(t, conn, ctx)
+	highest := second.next().GetStatus().GetNumber()
+
+	app.machineEvents.close()
+
+	last := first.next().GetStatus()
+	assert.True(t, last.GetEnded())
+	assert.Greater(t, last.GetNumber(), highest)
+
+	_, err := second.stream.Recv()
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+
+	nothing := func(*v1.WatchMachineEventsResponse) error {
+		t.Error("a status after the end")
+
+		return nil
+	}
+	require.Error(t, app.machineEvents.watch(ctx, nothing))
+
+	err = app.recordMachineEvents(func() error {
+		t.Error("a change after the end")
+
+		return nil
+	}, anEvent)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+
+	app.machineEvents.add(anEvent)
+	assert.Empty(t, waiting(app))
+}
+
+func TestOldestEvent(t *testing.T) {
+	l, now := newMachineEventList(), time.Now()
+	add := func(ago time.Duration) {
+		l.add(func() *v1.MachineEvent { return &v1.MachineEvent{Time: timestamppb.New(now.Add(-ago))} })
+	}
+	oldest := func() time.Duration {
+		return now.Sub(l.status(false, false).GetStatus().GetOldest().AsTime()).Round(time.Millisecond)
+	}
+
+	add(time.Second)
+
+	// It is on its way and nothing else waits.
+	l.take()
+	assert.Equal(t, time.Second, oldest())
+
+	// An expiry is older than what was there before.
+	add(0)
+	add(time.Minute)
+	assert.Equal(t, time.Minute, oldest())
+
+	l.pop()
+	l.pop()
+	l.taken(nil, true)
+	assert.Nil(t, l.status(false, false).GetStatus().GetOldest())
+}
+
+func TestLongName(t *testing.T) {
+	event := newMachineEvent(registered, &Machine{Hostname: strings.Repeat("ä", 1<<20)})
+	assert.Equal(t, strings.Repeat("ä", 127), event.GetHostname(), "still valid")
 }

@@ -117,8 +117,10 @@ message MachineEventStatus {
     // Events that were lost in the server, since it started. Their sequences are
     // left out.
     uint64                    dropped    = 6;
-    // When the oldest event that is still waiting happened. Empty if there is none.
+    // The earliest time of all events that are waiting or on their way. Empty if
+    // there is none.
     google.protobuf.Timestamp oldest     = 7;
-    // The server is stopping and everything was sent. Nothing comes after this.
+    // The server is stopping, everything was sent and nothing comes after this. It
+    // stays false if a change was still under way: then events may be missing.
     bool                      ended      = 8;
 }

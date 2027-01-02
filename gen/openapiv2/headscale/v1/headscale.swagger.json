@@ -1373,11 +1373,11 @@
         "oldest": {
           "type": "string",
           "format": "date-time",
-          "description": "When the oldest event that is still waiting happened. Empty if there is none."
+          "description": "The earliest time of all events that are waiting or on their way. Empty if\nthere is none."
         },
         "ended": {
           "type": "boolean",
-          "description": "The server is stopping and everything was sent. Nothing comes after this."
+          "description": "The server is stopping, everything was sent and nothing comes after this. It\nstays false if a change was still under way: then events may be missing."
         }
       },
       "description": "MachineEventStatus is about the server process that has the events."

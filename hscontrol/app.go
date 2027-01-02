@@ -875,7 +875,7 @@ func (h *Headscale) Serve() error {
 					grpcListener.Close()
 				}
 
-				h.machineEvents.end()
+				h.machineEvents.logRest()
 
 				// Close network listeners
 				promHTTPListener.Close()

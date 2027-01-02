@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,9 +28,13 @@ const (
 	machineEventsMaxStream = time.Hour
 	// So many events are sent before a stream looks for something else to do.
 	machineEventsPortion = 100
+	// A machine chooses its name, so the event gets only so many bytes of it.
+	machineEventsName = 255
 	// How long a graceful stop waits for the rest.
 	machineEventsStop = 2 * time.Second
 )
+
+var errMachineEventsEnded = status.Error(codes.Unavailable, "server is stopping")
 
 // machineEventList has the events that were not sent yet. It is only in memory: a
 // change never waits for it, and what is in it is gone when the server ends. One
@@ -54,9 +59,13 @@ type machineEventList struct {
 
 	mu      sync.Mutex
 	waiting []*v1.MachineEvent
-	// sending says that one more event is on its way. It may come back, so its place
+	// sending is one more event, which is on its way. It may come back, so its place
 	// stays reserved.
-	sending bool
+	sending *v1.MachineEvent
+	// changing is the number of changes under way. ended says that a client was told
+	// that nothing comes any more, so there are no changes after that.
+	changing int
+	ended    bool
 	// sequence is the number of the newest event, sent the one of the last event
 	// that was given to a connection.
 	sequence, sent, dropped uint64
@@ -82,8 +91,8 @@ func (l *machineEventList) close() {
 	}
 }
 
-// end says what was not sent when the server stops.
-func (l *machineEventList) end() {
+// logRest says what was not sent when the server stops.
+func (l *machineEventList) logRest() {
 	if l == nil {
 		return
 	}
@@ -123,13 +132,18 @@ func (l *machineEventList) add(describe func() *v1.MachineEvent) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	// Only the expiry worker still comes here then, and not with a change.
+	if l.ended {
+		return
+	}
+
 	l.sequence++
 	event.Sequence = l.sequence
 	l.waiting = append(l.waiting, event)
 	machineEvents.WithLabelValues(event.GetType().String()).Inc()
 
 	room := machineEventsLimit
-	if l.sending {
+	if l.sending != nil {
 		room--
 	}
 
@@ -170,9 +184,9 @@ func (l *machineEventList) take() *v1.MachineEvent {
 		return nil
 	}
 
-	l.sending = true
+	l.sending = l.pop()
 
-	return l.pop()
+	return l.sending
 }
 
 // taken says if an event was given to the connection. If not, it waits again.
@@ -180,7 +194,7 @@ func (l *machineEventList) taken(event *v1.MachineEvent, sent bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	l.sending = false
+	l.sending = nil
 
 	if sent {
 		l.sent = event.GetSequence()
@@ -189,18 +203,29 @@ func (l *machineEventList) taken(event *v1.MachineEvent, sent bool) {
 	}
 }
 
-func (l *machineEventList) status(active, ending bool) *v1.WatchMachineEventsResponse {
+// status returns nil after the end, because the last status has to stay the last.
+// With last, it is the end, if that is certain.
+func (l *machineEventList) status(active, last bool) *v1.WatchMachineEventsResponse {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if l.ended {
+		return nil
+	}
+
 	l.statuses++
+	l.ended = last && len(l.waiting) == 0 && l.sending == nil && l.changing == 0
 
 	now := &v1.MachineEventStatus{
 		ProcessId: l.process, StartedAt: timestamppb.New(l.started), Number: l.statuses, Active: active,
-		Sent: l.sent, Dropped: l.dropped, Ended: ending && len(l.waiting) == 0,
+		Sent: l.sent, Dropped: l.dropped, Ended: l.ended,
 	}
-	if len(l.waiting) > 0 {
-		now.Oldest = l.waiting[0].GetTime()
+
+	// The first one is not always the oldest: an expiry has the time of the expiry.
+	for _, event := range append([]*v1.MachineEvent{l.sending}, l.waiting...) {
+		if event != nil && (now.Oldest == nil || event.Time.AsTime().Before(now.Oldest.AsTime())) {
+			now.Oldest = event.Time
+		}
 	}
 
 	return &v1.WatchMachineEventsResponse{Content: &v1.WatchMachineEventsResponse_Status{Status: now}}
@@ -243,11 +268,19 @@ func (l *machineEventList) watch(
 		end = time.After(time.Until(deadline) * 9 / 10) //nolint:gomnd // Leaves some time.
 	}
 
+	report := func(active, last bool) error {
+		if now := l.status(active, last); now != nil {
+			return send(now)
+		}
+
+		return errMachineEventsEnded
+	}
+
 	// While another client gets the events, this one waits for its place.
 	place, wake := l.reader, (chan struct{})(nil)
 	active := func() bool { return place == nil }
 
-	if err := send(l.status(false, false)); err != nil {
+	if err := report(false, false); err != nil {
 		return err
 	}
 
@@ -258,12 +291,12 @@ func (l *machineEventList) watch(
 
 			place, wake = nil, l.wake
 
-			if err := send(l.status(true, false)); err != nil {
+			if err := report(true, false); err != nil {
 				return err
 			}
 		case <-wake:
 		case <-ticker.C:
-			if err := send(l.status(active(), false)); err != nil {
+			if err := report(active(), false); err != nil {
 				return err
 			}
 		case <-ctx.Done():
@@ -272,66 +305,102 @@ func (l *machineEventList) watch(
 			return status.Error(codes.Unavailable, "the deadline is near, connect again")
 		case <-l.done:
 			if !active() {
-				return status.Error(codes.Unavailable, "server is stopping")
+				return errMachineEventsEnded
 			}
 
-			for {
-				if last := l.status(true, true); last.GetStatus().GetEnded() {
-					return send(last)
-				}
-
-				if err := l.sendWaiting(ctx, send); err != nil {
+			for more := true; more; {
+				var err error
+				if more, err = l.sendWaiting(ctx, send); err != nil {
 					return err
 				}
 			}
+
+			return report(true, true)
 		}
 
 		if active() {
-			if err := l.sendWaiting(ctx, send); err != nil {
+			more, err := l.sendWaiting(ctx, send)
+			if err != nil {
 				return err
+			}
+
+			if more {
+				l.wakeUp()
 			}
 		}
 	}
 }
 
-// sendWaiting gives a portion of the events to the connection. That doesn't mean
+// sendWaiting gives a portion of the events to the connection, and says if there
+// may be more. That doesn't mean
 // that the client has them: if the connection breaks, the numbers show what is
 // missing.
 func (l *machineEventList) sendWaiting(
 	ctx context.Context,
 	send func(*v1.WatchMachineEventsResponse) error,
-) error {
+) (bool, error) {
 	for range machineEventsPortion {
 		if ctx.Err() != nil {
-			return status.FromContextError(ctx.Err()).Err()
+			return false, status.FromContextError(ctx.Err()).Err()
 		}
 
 		event := l.take()
 		if event == nil {
-			return nil
+			return false, nil
 		}
 
 		err := send(&v1.WatchMachineEventsResponse{Content: &v1.WatchMachineEventsResponse_Event{Event: event}})
 		l.taken(event, err == nil)
 
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 
-	l.wakeUp()
+	return true, nil
+}
+
+// begin and finish are around a change. It is refused after the end, because
+// nobody would hear of it.
+func (l *machineEventList) begin() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.ended {
+		return errMachineEventsEnded
+	}
+
+	l.changing++
 
 	return nil
 }
 
+func (l *machineEventList) finish() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.changing--
+}
+
 // recordMachineEvents makes a change and describes it afterwards. The change does
 // nothing more than without the list.
-func (h *Headscale) recordMachineEvents(change func() error, describe func() *v1.MachineEvent) error {
-	if err := change(); err != nil || h.machineEvents == nil {
+func (h *Headscale) recordMachineEvents(change func() error, describe ...func() *v1.MachineEvent) error {
+	if h.machineEvents == nil {
+		return change()
+	}
+
+	if err := h.machineEvents.begin(); err != nil {
+		return err
+	}
+	defer h.machineEvents.finish()
+
+	if err := change(); err != nil {
 		return err
 	}
 
-	h.machineEvents.add(describe)
+	for _, d := range describe {
+		h.machineEvents.add(d)
+	}
 
 	return nil
 }
@@ -371,17 +440,14 @@ func (h *Headscale) saveRoute(route *Route, machine *Machine, what v1.MachineEve
 }
 
 func (h *Headscale) deleteRoutes(routes ...Route) error {
-	if err := h.db.Unscoped().Delete(&routes).Error; err != nil || h.machineEvents == nil {
-		return err
-	}
-
+	describe := make([]func() *v1.MachineEvent, len(routes))
 	for i := range routes {
-		h.machineEvents.add(func() *v1.MachineEvent {
+		describe[i] = func() *v1.MachineEvent {
 			return newRouteEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_ROUTE_DELETED, &routes[i], &routes[i].Machine)
-		})
+		}
 	}
 
-	return nil
+	return h.recordMachineEvents(func() error { return h.db.Unscoped().Delete(&routes).Error }, describe...)
 }
 
 // noticeExpiry reports a machine whose time has passed since the worker looked the
@@ -416,7 +482,7 @@ func newMachineEvent(what v1.MachineEventType, machine *Machine) *v1.MachineEven
 		Type:             what,
 		MachineId:        machine.ID,
 		MachineCreatedAt: toTimestamp(&machine.CreatedAt),
-		Hostname:         machine.Hostname,
+		Hostname:         strings.ToValidUTF8(machine.Hostname[:min(len(machine.Hostname), machineEventsName)], ""),
 		GivenName:        machine.GivenName,
 		User:             machine.User.Name,
 		IpAddresses:      machine.IPAddresses.ToStringSlice(),

@@ -584,9 +584,11 @@ type MachineEventStatus struct {
 	// Events that were lost in the server, since it started. Their sequences are
 	// left out.
 	Dropped uint64 `protobuf:"varint,6,opt,name=dropped,proto3" json:"dropped,omitempty"`
-	// When the oldest event that is still waiting happened. Empty if there is none.
+	// The earliest time of all events that are waiting or on their way. Empty if
+	// there is none.
 	Oldest *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=oldest,proto3" json:"oldest,omitempty"`
-	// The server is stopping and everything was sent. Nothing comes after this.
+	// The server is stopping, everything was sent and nothing comes after this. It
+	// stays false if a change was still under way: then events may be missing.
 	Ended bool `protobuf:"varint,8,opt,name=ended,proto3" json:"ended,omitempty"`
 }
 
