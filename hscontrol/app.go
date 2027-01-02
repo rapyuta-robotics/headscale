@@ -875,8 +875,6 @@ func (h *Headscale) Serve() error {
 					grpcListener.Close()
 				}
 
-				h.machineEvents.stop()
-
 				// Close network listeners
 				promHTTPListener.Close()
 				httpListener.Close()
@@ -894,6 +892,8 @@ func (h *Headscale) Serve() error {
 				if err != nil {
 					log.Error().Err(err).Msg("Failed to close db")
 				}
+
+				h.machineEvents.logUnsent()
 
 				log.Info().
 					Msg("Headscale stopped")

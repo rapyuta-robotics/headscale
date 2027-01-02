@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v2"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -504,7 +506,7 @@ func TestStopWithoutAClient(t *testing.T) {
 	started := time.Now()
 
 	app.machineEvents.close()
-	app.machineEvents.stop()
+	app.machineEvents.logUnsent()
 	assert.Less(t, time.Since(started), time.Second)
 	assert.Len(t, waiting(app), 1)
 }
@@ -812,15 +814,70 @@ func TestStopDuringAChange(t *testing.T) {
 	_, err := client.stream.Recv()
 	assert.Equal(t, codes.Unavailable, status.Code(err), "no clean end")
 
-	app.machineEvents.stop()
 	close(release)
 	require.NoError(t, <-done)
-	assert.EqualValues(t, 1, app.machineEvents.dropped)
 
 	// Also one that begins after that.
 	join(t, app, "late", key)
-	assert.EqualValues(t, 2, app.machineEvents.dropped)
-	assert.Empty(t, waiting(app))
+	assert.Len(t, waiting(app), 2, "both are counted at the end")
+}
+
+// stuckLog is a log that takes nothing until it is released.
+type stuckLog struct{ writing, release chan struct{} }
+
+func (s *stuckLog) Write(p []byte) (int, error) {
+	s.writing <- struct{}{}
+	<-s.release
+
+	return len(p), nil
+}
+
+// A change never waits for the log.
+func TestStuckLog(t *testing.T) {
+	stuck := &stuckLog{make(chan struct{}, 9), make(chan struct{})}
+	before := log.Logger
+	log.Logger = zerolog.New(stuck)
+
+	l, done := newMachineEventList(), make(chan struct{})
+
+	go func() {
+		l.add(func() *v1.MachineEvent { panic("made up") })
+		l.add(anEvent)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("an event waits for the log of a panic")
+	}
+
+	<-stuck.writing
+
+	ended := make(chan struct{})
+
+	go func() {
+		l.logUnsent()
+		close(ended)
+	}()
+
+	<-stuck.writing
+
+	free := l.mu.TryLock()
+	assert.True(t, free, "the list is locked while the log is written")
+
+	if free {
+		l.mu.Unlock()
+	}
+
+	close(stuck.release)
+	<-ended
+	<-done
+	time.Sleep(50 * time.Millisecond)
+
+	log.Logger = before
+
+	assert.EqualValues(t, 1, l.dropped)
 }
 
 func TestOldestEvent(t *testing.T) {
@@ -843,10 +900,34 @@ func TestOldestEvent(t *testing.T) {
 	add(time.Minute)
 	assert.Equal(t, time.Minute, oldest())
 
-	l.pop()
-	l.pop()
+	// It stays the limit until nothing is left: that is never too late.
+	l.taken(nil, true)
+	l.take()
+	l.taken(nil, true)
+	assert.Equal(t, time.Minute, oldest())
+
+	l.take()
+	assert.Equal(t, time.Minute, oldest())
 	l.taken(nil, true)
 	assert.Nil(t, l.status(false).GetStatus().GetOldest())
+}
+
+// What happened before the time of a status is in the numbers of that status.
+func TestStatusHasItsOwnTime(t *testing.T) {
+	l := newMachineEventList()
+
+	l.mu.Lock()
+
+	got := make(chan time.Time)
+
+	go func() { got <- l.status(false).GetStatus().GetTime().AsTime() }()
+
+	time.Sleep(50 * time.Millisecond)
+
+	free := time.Now()
+
+	l.mu.Unlock()
+	assert.False(t, (<-got).Before(free), "taken before it had the numbers")
 }
 
 func TestLongName(t *testing.T) {

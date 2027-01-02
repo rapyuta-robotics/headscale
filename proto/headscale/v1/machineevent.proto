@@ -119,7 +119,9 @@ message MachineEventStatus {
     // Events that were lost in the server, since it started. Their sequences are
     // left out.
     uint64                    dropped    = 6;
-    // The earliest time of all events that are waiting or on their way. Empty if
-    // there is none.
+    // No event that is waiting or on its way happened before this. Empty if there is
+    // none.
     google.protobuf.Timestamp oldest     = 7;
+    // When these numbers were taken. A status can arrive much later.
+    google.protobuf.Timestamp time       = 8;
 }

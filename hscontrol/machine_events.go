@@ -62,8 +62,9 @@ type machineEventList struct {
 	// sending is one more event, which is on its way. It may come back, so its place
 	// stays reserved.
 	sending *v1.MachineEvent
-	// stopped says that no client gets anything any more.
-	stopped bool
+	// oldest is not after any event in waiting or sending. It starts again when
+	// there is none left, so that nobody has to search.
+	oldest time.Time
 	// sequence is the number of the newest event, sent the one of the last event
 	// that was given to a connection.
 	sequence, sent, dropped uint64
@@ -90,19 +91,18 @@ func (l *machineEventList) close() {
 	}
 }
 
-// stop logs what was not sent, and lets add log what still comes.
-func (l *machineEventList) stop() {
+// logUnsent says what was not sent, when nothing can happen any more.
+func (l *machineEventList) logUnsent() {
 	if l == nil {
 		return
 	}
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	unsent := len(l.waiting)
+	l.mu.Unlock()
 
-	l.stopped = true
-
-	if lost := len(l.waiting); lost > 0 {
-		log.Warn().Int("events", lost).Msg("Machine events were not sent before the stop")
+	if unsent > 0 {
+		log.Warn().Int("events", unsent).Msg("Machine events were not sent before the stop")
 	}
 }
 
@@ -111,7 +111,8 @@ func (l *machineEventList) stop() {
 func (l *machineEventList) add(describe func() *v1.MachineEvent) {
 	defer func() {
 		if reason := recover(); reason != nil {
-			log.Error().Interface("reason", reason).Msg("Describing a machine event panicked")
+			// The change doesn't wait for the log either.
+			go log.Error().Interface("reason", reason).Msg("Describing a machine event panicked")
 
 			l.mu.Lock()
 			defer l.mu.Unlock()
@@ -134,16 +135,13 @@ func (l *machineEventList) add(describe func() *v1.MachineEvent) {
 	defer l.mu.Unlock()
 
 	l.sequence++
-
-	if l.stopped {
-		l.drop()
-		log.Warn().Msg("A machine event came too late to be sent")
-
-		return
-	}
-
 	event.Sequence = l.sequence
 	l.waiting = append(l.waiting, event)
+
+	if at := event.Time.AsTime(); l.oldest.IsZero() || at.Before(l.oldest) {
+		l.oldest = at
+	}
+
 	machineEvents.WithLabelValues(event.GetType().String()).Inc()
 
 	room := machineEventsLimit
@@ -205,6 +203,10 @@ func (l *machineEventList) taken(event *v1.MachineEvent, sent bool) {
 	} else {
 		l.waiting = slices.Insert(l.waiting, 0, event)
 	}
+
+	if len(l.waiting) == 0 {
+		l.oldest = time.Time{}
+	}
 }
 
 func (l *machineEventList) status(active bool) *v1.WatchMachineEventsResponse {
@@ -215,14 +217,11 @@ func (l *machineEventList) status(active bool) *v1.WatchMachineEventsResponse {
 
 	now := &v1.MachineEventStatus{
 		ProcessId: l.process, StartedAt: timestamppb.New(l.started), Number: l.statuses, Active: active,
-		Sent: l.sent, Dropped: l.dropped,
+		Sent: l.sent, Dropped: l.dropped, Time: timestamppb.Now(),
 	}
 
-	// The first one is not always the oldest: an expiry has the time of the expiry.
-	for _, event := range append([]*v1.MachineEvent{l.sending}, l.waiting...) {
-		if event != nil && (now.Oldest == nil || event.Time.AsTime().Before(now.Oldest.AsTime())) {
-			now.Oldest = event.Time
-		}
+	if !l.oldest.IsZero() {
+		now.Oldest = timestamppb.New(l.oldest)
 	}
 
 	return &v1.WatchMachineEventsResponse{Content: &v1.WatchMachineEventsResponse_Status{Status: now}}

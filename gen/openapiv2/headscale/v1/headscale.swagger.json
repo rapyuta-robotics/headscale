@@ -1373,7 +1373,12 @@
         "oldest": {
           "type": "string",
           "format": "date-time",
-          "description": "The earliest time of all events that are waiting or on their way. Empty if\nthere is none."
+          "description": "No event that is waiting or on its way happened before this. Empty if there is\nnone."
+        },
+        "time": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When these numbers were taken. A status can arrive much later."
         }
       },
       "description": "MachineEventStatus is about the server process that has the events.\nIf the process changes, events of the old one may be missing: a machine can join\nuntil the very end of a process, so the server never says that it sent everything."
