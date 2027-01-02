@@ -98,6 +98,10 @@ type MachineEvent struct {
 	RouteEnabled bool
 
 	Missing uint64
+
+	// Only if a connection of the machine caused the event.
+	ClientAddress       string
+	ClientAddressSource int32
 }
 
 // machineEventLog wakes the subscribers. missing counts the events for which not
@@ -245,6 +249,14 @@ func newAuthorizedEvent(
 
 	if registerMethod != RegisterMethodAuthKey {
 		event.AuthKeyID = 0
+	}
+
+	return event
+}
+
+func (event *MachineEvent) from(client clientAddress) *MachineEvent {
+	if client.address.IsValid() {
+		event.ClientAddress, event.ClientAddressSource = client.address.String(), int32(client.source)
 	}
 
 	return event
@@ -547,6 +559,9 @@ func (event *MachineEvent) toProto() *v1.MachineEvent {
 		Route:            event.Route,
 		RouteEnabled:     event.RouteEnabled,
 		Missing:          event.Missing,
+
+		ClientAddress:       event.ClientAddress,
+		ClientAddressSource: v1.MachineEventAddressSource(event.ClientAddressSource),
 	}
 
 	if event.AuthKeyID != 0 {

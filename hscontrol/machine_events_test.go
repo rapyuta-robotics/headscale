@@ -197,7 +197,7 @@ func TestMachineEventsOfEphemeralMachines(t *testing.T) {
 
 	app.expireEphemeralNodesWorker()
 
-	require.NoError(t, app.expireMachine(active, loggedOut))
+	require.NoError(t, app.expireMachine(active, loggedOut, clientAddress{}))
 	require.NoError(t, app.HardDeleteMachine(active))
 
 	events := stored(t, app)

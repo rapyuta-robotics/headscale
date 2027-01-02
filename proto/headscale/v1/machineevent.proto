@@ -34,6 +34,15 @@ enum MachineEventType {
     MACHINE_EVENT_TYPE_EVENTS_MISSING     = 14;
 }
 
+// How the address of a client is known.
+enum MachineEventAddressSource {
+    MACHINE_EVENT_ADDRESS_SOURCE_UNSPECIFIED = 0;
+    // A trusted proxy named it.
+    MACHINE_EVENT_ADDRESS_SOURCE_PROXY       = 1;
+    // The other end of the connection, which is not a trusted proxy.
+    MACHINE_EVENT_ADDRESS_SOURCE_SOCKET      = 2;
+}
+
 // MachineEvent is the state of a machine right after something happened to it.
 // It never has a key, only the ID of the pre-auth key.
 message MachineEvent {
@@ -62,6 +71,11 @@ message MachineEvent {
     bool                      route_enabled      = 17;
     // Only for EVENTS_MISSING.
     uint64                    missing            = 18;
+    // Where the connection came from that registered, authorized or logged out
+    // the machine. Empty if there was none, for example on the command line, or
+    // if it is not known.
+    string                    client_address     = 19;
+    MachineEventAddressSource client_address_source = 20;
 }
 
 // MachineEventKey describes the pre-auth key that let the machine in.

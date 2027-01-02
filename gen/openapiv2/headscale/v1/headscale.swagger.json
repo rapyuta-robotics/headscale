@@ -1301,9 +1301,26 @@
           "type": "string",
           "format": "uint64",
           "description": "Only for EVENTS_MISSING."
+        },
+        "clientAddress": {
+          "type": "string",
+          "description": "Where the connection came from that registered, authorized or logged out\nthe machine. Empty if there was none, for example on the command line, or\nif it is not known."
+        },
+        "clientAddressSource": {
+          "$ref": "#/definitions/v1MachineEventAddressSource"
         }
       },
       "description": "MachineEvent is the state of a machine right after something happened to it.\nIt never has a key, only the ID of the pre-auth key."
+    },
+    "v1MachineEventAddressSource": {
+      "type": "string",
+      "enum": [
+        "MACHINE_EVENT_ADDRESS_SOURCE_UNSPECIFIED",
+        "MACHINE_EVENT_ADDRESS_SOURCE_PROXY",
+        "MACHINE_EVENT_ADDRESS_SOURCE_SOCKET"
+      ],
+      "default": "MACHINE_EVENT_ADDRESS_SOURCE_UNSPECIFIED",
+      "description": "How the address of a client is known.\n\n - MACHINE_EVENT_ADDRESS_SOURCE_PROXY: A trusted proxy named it.\n - MACHINE_EVENT_ADDRESS_SOURCE_SOCKET: The other end of the connection, which is not a trusted proxy."
     },
     "v1MachineEventKey": {
       "type": "object",

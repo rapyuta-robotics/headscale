@@ -341,6 +341,7 @@ func (h *Headscale) expireExpiredMachinesWorker() {
 				err := h.expireMachine(
 					&machines[index],
 					v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED,
+					clientAddress{},
 				)
 				if err != nil {
 					log.Error().

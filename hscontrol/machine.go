@@ -425,16 +425,20 @@ func (h *Headscale) SetTags(machine *Machine, tags []string) error {
 
 // ExpireMachine takes a Machine struct and sets the expire field to now.
 func (h *Headscale) ExpireMachine(machine *Machine) error {
-	return h.expireMachine(machine, v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST)
+	return h.expireMachine(machine, v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST, clientAddress{})
 }
 
-func (h *Headscale) expireMachine(machine *Machine, why v1.MachineEventType) error {
+func (h *Headscale) expireMachine(
+	machine *Machine,
+	why v1.MachineEventType,
+	client clientAddress,
+) error {
 	now := time.Now()
 	machine.Expiry = &now
 
 	h.setLastStateChangeToNow(machine.User)
 
-	if err := h.saveMachine(machine, newMachineEvent(why, machine)); err != nil {
+	if err := h.saveMachine(machine, newMachineEvent(why, machine).from(client)); err != nil {
 		return fmt.Errorf("failed to expire machine in the database: %w", err)
 	}
 
@@ -483,6 +487,15 @@ func (h *Headscale) RefreshMachine(
 	expiry time.Time,
 	registerMethod string,
 ) error {
+	return h.refreshMachine(machine, expiry, registerMethod, clientAddress{})
+}
+
+func (h *Headscale) refreshMachine(
+	machine *Machine,
+	expiry time.Time,
+	registerMethod string,
+	client clientAddress,
+) error {
 	now := time.Now()
 
 	machine.LastSuccessfulUpdate = &now
@@ -492,7 +505,7 @@ func (h *Headscale) RefreshMachine(
 
 	if err := h.saveMachine(machine, newAuthorizedEvent(
 		v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, machine, registerMethod,
-	)); err != nil {
+	).from(client)); err != nil {
 		return fmt.Errorf(
 			"failed to refresh machine (update expiration) in the database: %w",
 			err,
@@ -935,6 +948,10 @@ func (h *Headscale) RegisterMachineFromAuthCallback(
 // RegisterMachine is executed from the CLI to register a new Machine using its MachineKey.
 func (h *Headscale) RegisterMachine(machine Machine,
 ) (*Machine, error) {
+	return h.registerMachine(machine, clientAddress{})
+}
+
+func (h *Headscale) registerMachine(machine Machine, client clientAddress) (*Machine, error) {
 	log.Debug().
 		Str("machine", machine.Hostname).
 		Str("machine_key", machine.MachineKey).
@@ -948,7 +965,7 @@ func (h *Headscale) RegisterMachine(machine Machine,
 	if len(machine.IPAddresses) > 0 {
 		if err := h.saveMachine(&machine, newAuthorizedEvent(
 			v1.MachineEventType_MACHINE_EVENT_TYPE_REAUTHORIZED, &machine, machine.RegisterMethod,
-		)); err != nil {
+		).from(client)); err != nil {
 			return nil, fmt.Errorf("failed register existing machine in the database: %w", err)
 		}
 
@@ -985,7 +1002,7 @@ func (h *Headscale) RegisterMachine(machine Machine,
 
 	if err := h.saveMachine(&machine, newAuthorizedEvent(
 		v1.MachineEventType_MACHINE_EVENT_TYPE_REGISTERED, &machine, machine.RegisterMethod,
-	)); err != nil {
+	).from(client)); err != nil {
 		return nil, fmt.Errorf("failed register(save) machine in the database: %w", err)
 	}
 
