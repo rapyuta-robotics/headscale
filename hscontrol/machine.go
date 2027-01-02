@@ -433,8 +433,12 @@ func (h *Headscale) expireMachine(
 	why v1.MachineEventType,
 	client clientAddress,
 ) error {
-	now := time.Now()
-	machine.Expiry = &now
+	// An expiry that has passed stays as it is, so that everyone who notices it
+	// reports the same one.
+	if why != v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED {
+		now := time.Now()
+		machine.Expiry = &now
+	}
 
 	h.setLastStateChangeToNow(machine.User)
 
