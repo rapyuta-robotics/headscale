@@ -443,4 +443,28 @@ func TestRenamedUserIsUnknown(t *testing.T) {
 
 	assert.Empty(t, names["renamed"])
 	assert.Equal(t, "two", names["after"])
+
+	// The change is done, but nobody described it yet.
+	machine := &Machine{MachineKey: "p", Hostname: "pause", GivenName: "pause", UserID: 1}
+	require.NoError(t, app.saveMachine(machine, func() *MachineEvent {
+		require.NoError(t, app.RenameUser("two", "three"))
+
+		return newMachineEvent(registered, machine)
+	}))
+
+	// It expired before the last change of its user, and nobody noticed.
+	expiry := time.Now().Add(-machineEventsExpiryGrace - time.Minute)
+	require.NoError(t, app.db.Save(&Machine{
+		MachineKey: "e", Hostname: "expired", GivenName: "expired", UserID: 1, Expiry: &expiry,
+	}).Error)
+	require.NoError(t, app.recordOverlookedExpiries(context.Background(), time.Now()))
+
+	for _, event := range stored(t, app) {
+		if event.Hostname == "pause" || event.Hostname == "expired" {
+			names[event.Hostname] = "user:" + event.UserName
+		}
+	}
+
+	assert.Equal(t, "user:", names["pause"])
+	assert.Equal(t, "user:", names["expired"])
 }

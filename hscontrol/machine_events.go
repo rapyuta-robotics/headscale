@@ -127,6 +127,9 @@ type MachineEvent struct {
 	// Only if a connection of the machine caused the event.
 	ClientAddress       string
 	ClientAddressSource int32
+
+	// began is when the change began. It is not stored.
+	began time.Time
 }
 
 // machineChange is a change that is done, and when it began.
@@ -233,7 +236,7 @@ func (l *machineEventLog) offer(began time.Time, describe func() []*MachineEvent
 	values := make([]MachineEvent, len(events))
 
 	for i, event := range events {
-		event.OccurredAt = &now
+		event.OccurredAt, event.began = &now, began
 		key := event.key()
 		event.Key = &key
 		event.IPAddresses, event.ForcedTags = slices.Clone(event.IPAddresses), slices.Clone(event.ForcedTags)
@@ -812,8 +815,9 @@ func (event *MachineEvent) complete(tx *gorm.DB) error {
 			return err
 		}
 
-		// A user can be renamed.
-		if event.OccurredAt != nil && !user.UpdatedAt.After(*event.OccurredAt) {
+		// A user can be renamed at any time after the change, also before the
+		// event has its time.
+		if !user.UpdatedAt.After(event.began) {
 			event.UserName = user.Name
 		}
 	}
@@ -1138,7 +1142,7 @@ func (h *Headscale) recordOverlookedExpiries(ctx context.Context, now time.Time)
 	db := h.machineEvents.db.Load().WithContext(ctx)
 
 	var machines []Machine
-	if err := db.Preload("User").
+	if err := db.
 		Where("expiry > ? AND expiry < ?",
 			now.Add(-machineEventsExpiryWindow), now.Add(-machineEventsExpiryGrace)).
 		Find(&machines).Error; err != nil {
@@ -1151,7 +1155,7 @@ func (h *Headscale) recordOverlookedExpiries(ctx context.Context, now time.Time)
 		for i := start; i < min(start+machineEventsBatch, len(machines)); i++ {
 			event := newMachineEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED, &machines[i])
 			key := event.key()
-			event.Key, event.OccurredAt = &key, event.Expiry
+			event.Key, event.OccurredAt, event.began = &key, event.Expiry, *event.Expiry
 			events[key] = event
 		}
 
