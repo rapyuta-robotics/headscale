@@ -337,6 +337,8 @@ machine_events:
   # 192.0.2.0/24. With them, an event has the address that the machine connected
   # from. A proxy in the list has to replace X-Real-IP in every request, and
   # nothing else in these networks should reach headscale directly: it could
-  # claim any address. Any other peer is reported with its own address.
+  # claim any address. Without exactly one valid X-Real-IP from a proxy the
+  # address stays empty, because its own address says nothing about the machine.
+  # Any other peer is reported with its own address.
   # Empty: events have no address.
   trusted_proxies: []
