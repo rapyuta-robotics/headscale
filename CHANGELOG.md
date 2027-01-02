@@ -7,6 +7,13 @@
 
 - Code reorganisation, a lot of code has moved, please review the following PRs accordingly [#1444](https://github.com/juanfont/headscale/pull/1444)
 
+## Unreleased (-rr)
+### Added
+- Log of machine events and the gRPC stream `WatchMachineEvents` (off by default, `machine_events.enabled`)
+- Machine events have the address that the machine connected from (off by default, `machine_events.trusted_proxies`)
+### Changed
+- Authenticate streaming calls like unary calls. gRPC reflection now needs the API key, too
+
 ## 0.22.5-rr (2024-05-02)
 ### Fixed
 - High CPU consumption during multiple machines/nodes connect/disconnect in tailnet

@@ -38,4 +38,20 @@ var (
 		Name:      "update_request_received_on_channel_total",
 		Help:      "The number of update requests received on an update channel",
 	}, []string{"user", "machine"})
+
+	machineEventsStored = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: prometheusNamespace,
+		Name:      "machine_events_total",
+		Help:      "The number of stored machine events",
+	}, []string{"type"})
+	machineEventsFailed = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: prometheusNamespace,
+		Name:      "machine_events_failed_total",
+		Help:      "The number of machine events that could not be stored",
+	})
+	machineEventsSubscribers = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: prometheusNamespace,
+		Name:      "machine_events_subscribers",
+		Help:      "The number of open streams of machine events",
+	})
 )

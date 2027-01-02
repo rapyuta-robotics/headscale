@@ -1,6 +1,7 @@
 package hscontrol
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -66,6 +67,9 @@ func (h *Headscale) NoiseUpgradeHandler(
 		return
 	}
 
+	// The request is gone after the upgrade, so this has to be read now.
+	client := h.cfg.MachineEvents.clientAddress(req)
+
 	noiseServer := noiseServer{
 		headscale: h,
 		challenge: key.NewChallenge(),
@@ -114,6 +118,7 @@ func (h *Headscale) NoiseUpgradeHandler(
 	noiseServer.http2Server.ServeConn(
 		noiseConn,
 		&http2.ServeConnOpts{
+			Context:    withClientAddress(context.Background(), client),
 			BaseConfig: noiseServer.httpBaseConfig,
 		},
 	)

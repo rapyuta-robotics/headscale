@@ -13,6 +13,8 @@ import (
 	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+
+	v1 "github.com/juanfont/headscale/gen/go/headscale/v1"
 )
 
 const (
@@ -102,11 +104,12 @@ func (h *Headscale) handleRegisterCommon(
 	isNoise bool,
 ) {
 	now := time.Now().UTC()
+	client := h.clientAddressOf(req)
 	machine, err := h.GetMachineByAnyKey(machineKey, registerRequest.NodeKey, registerRequest.OldNodeKey)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		// If the machine has AuthKey set, handle registration via PreAuthKeys
 		if registerRequest.Auth.AuthKey != "" {
-			h.handleAuthKeyCommon(writer, registerRequest, machineKey, isNoise)
+			h.handleAuthKeyCommon(writer, registerRequest, machineKey, client, isNoise)
 
 			return
 		}
@@ -246,7 +249,7 @@ func (h *Headscale) handleRegisterCommon(
 			//   https://github.com/tailscale/tailscale/blob/main/tailcfg/tailcfg.go#L648
 			if !registerRequest.Expiry.IsZero() &&
 				registerRequest.Expiry.UTC().Before(now) {
-				h.handleMachineLogOutCommon(writer, *machine, machineKey, isNoise)
+				h.handleMachineLogOutCommon(writer, *machine, machineKey, client, isNoise)
 
 				return
 			}
@@ -283,7 +286,7 @@ func (h *Headscale) handleRegisterCommon(
 		}
 
 		// The machine has expired or it is logged out
-		h.handleMachineExpiredOrLoggedOutCommon(writer, registerRequest, *machine, machineKey, isNoise)
+		h.handleMachineExpiredOrLoggedOutCommon(writer, registerRequest, *machine, machineKey, client, isNoise)
 
 		// TODO(juan): RegisterRequest includes an Expiry time, that we could optionally use
 		machine.Expiry = &time.Time{}
@@ -312,6 +315,7 @@ func (h *Headscale) handleAuthKeyCommon(
 	writer http.ResponseWriter,
 	registerRequest tailcfg.RegisterRequest,
 	machineKey key.MachinePublic,
+	client clientAddress,
 	isNoise bool,
 ) {
 	log.Debug().
@@ -398,7 +402,7 @@ func (h *Headscale) handleAuthKeyCommon(
 
 		machine.NodeKey = nodeKey
 		machine.AuthKeyID = uint(pak.ID)
-		err := h.RefreshMachine(machine, registerRequest.Expiry)
+		err := h.refreshMachine(machine, registerRequest.Expiry, RegisterMethodAuthKey, client)
 		if err != nil {
 			log.Error().
 				Caller().
@@ -455,8 +459,9 @@ func (h *Headscale) handleAuthKeyCommon(
 			ForcedTags:     pak.toProto().AclTags,
 		}
 
-		machine, err = h.RegisterMachine(
+		machine, err = h.registerMachine(
 			machineToRegister,
+			client,
 		)
 		if err != nil {
 			log.Error().
@@ -592,6 +597,7 @@ func (h *Headscale) handleMachineLogOutCommon(
 	writer http.ResponseWriter,
 	machine Machine,
 	machineKey key.MachinePublic,
+	client clientAddress,
 	isNoise bool,
 ) {
 	resp := tailcfg.RegisterResponse{}
@@ -601,7 +607,7 @@ func (h *Headscale) handleMachineLogOutCommon(
 		Str("machine", machine.Hostname).
 		Msg("Client requested logout")
 
-	err := h.ExpireMachine(&machine)
+	err := h.expireMachine(&machine, v1.MachineEventType_MACHINE_EVENT_TYPE_LOGGED_OUT, client)
 	if err != nil {
 		log.Error().
 			Caller().
@@ -789,12 +795,13 @@ func (h *Headscale) handleMachineExpiredOrLoggedOutCommon(
 	registerRequest tailcfg.RegisterRequest,
 	machine Machine,
 	machineKey key.MachinePublic,
+	client clientAddress,
 	isNoise bool,
 ) {
 	resp := tailcfg.RegisterResponse{}
 
 	if registerRequest.Auth.AuthKey != "" {
-		h.handleAuthKeyCommon(writer, registerRequest, machineKey, isNoise)
+		h.handleAuthKeyCommon(writer, registerRequest, machineKey, client, isNoise)
 
 		return
 	}

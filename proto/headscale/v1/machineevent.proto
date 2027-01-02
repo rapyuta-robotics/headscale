@@ -1,0 +1,135 @@
+syntax = "proto3";
+package headscale.v1;
+option  go_package = "github.com/juanfont/headscale/gen/go/v1";
+
+import "google/protobuf/timestamp.proto";
+
+enum MachineEventType {
+    MACHINE_EVENT_TYPE_UNSPECIFIED        = 0;
+    // A new machine was registered.
+    MACHINE_EVENT_TYPE_REGISTERED         = 1;
+    // A known machine was authorized again.
+    MACHINE_EVENT_TYPE_REAUTHORIZED       = 2;
+    // The client logged out.
+    MACHINE_EVENT_TYPE_LOGGED_OUT         = 3;
+    // The expiry time of the machine has passed.
+    MACHINE_EVENT_TYPE_EXPIRED            = 4;
+    // The machine was expired through the API or the command line.
+    MACHINE_EVENT_TYPE_EXPIRED_BY_REQUEST = 5;
+    // The machine was deleted through the API or the command line.
+    MACHINE_EVENT_TYPE_DELETED            = 6;
+    // An ephemeral machine was removed after its logout or after it had been
+    // inactive for too long.
+    MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED  = 7;
+    // The machine was moved to another user.
+    MACHINE_EVENT_TYPE_MOVED              = 8;
+    MACHINE_EVENT_TYPE_ROUTE_ADVERTISED   = 9;
+    MACHINE_EVENT_TYPE_ROUTE_WITHDRAWN    = 10;
+    MACHINE_EVENT_TYPE_ROUTE_ENABLED      = 11;
+    MACHINE_EVENT_TYPE_ROUTE_DISABLED     = 12;
+    MACHINE_EVENT_TYPE_ROUTE_DELETED      = 13;
+    // Something happened before this that is not in the log. missing says how
+    // many events could not be stored. It is 0 if nobody knows whether there were
+    // any: a server ended without storing everything, or nobody kept the log for
+    // a while.
+    // A server that ended before it reached the log for the first time is not
+    // noticed.
+    MACHINE_EVENT_TYPE_EVENTS_MISSING     = 14;
+}
+
+// How the address of a client is known.
+enum MachineEventAddressSource {
+    MACHINE_EVENT_ADDRESS_SOURCE_UNSPECIFIED = 0;
+    // A trusted proxy named it.
+    MACHINE_EVENT_ADDRESS_SOURCE_PROXY       = 1;
+    // The other end of the connection, which is not a trusted proxy.
+    MACHINE_EVENT_ADDRESS_SOURCE_SOCKET      = 2;
+}
+
+// MachineEvent is the state of a machine right after something happened to it.
+// It never has a key, only the ID of the pre-auth key. Events are stored in the
+// background, so that no machine waits for them. The log says if events may be
+// missing, but it doesn't promise to notice every loss.
+message MachineEvent {
+    // One higher than the event that was stored before. Changes at almost the same
+    // time may be stored in another order than they happened.
+    uint64                    sequence           = 1;
+    // When it happened, by the clock of the server.
+    google.protobuf.Timestamp time               = 2;
+    MachineEventType          type               = 3;
+    uint64                    machine_id         = 4;
+    google.protobuf.Timestamp machine_created_at = 5;
+    string                    hostname           = 6;
+    string                    given_name         = 7;
+    // Empty if it is not known, for example because the user was renamed before the
+    // event was stored.
+    string                    user               = 8;
+    // Only for MOVED.
+    string                    previous_user      = 9;
+    repeated string           ip_addresses       = 10;
+    // Only for EPHEMERAL_REMOVED and DELETED: the machine had already expired or
+    // logged out.
+    bool                      expired            = 11;
+    google.protobuf.Timestamp expiry             = 12;
+    // How the machine was authorized: "authkey", "cli" or "oidc".
+    string                    register_method    = 13;
+    repeated string           forced_tags        = 14;
+    MachineEventKey           auth_key           = 15;
+    // Only for the events of a route.
+    string                    route              = 16;
+    bool                      route_enabled      = 17;
+    // Only for EVENTS_MISSING.
+    uint64                    missing            = 18;
+    // Only for EVENTS_MISSING: they happened between this and time. time is when the
+    // loss was noticed, so the real span can be shorter.
+    google.protobuf.Timestamp missing_since      = 21;
+    // Where the connection came from that registered, authorized or logged out
+    // the machine. Empty if there was none, for example on the command line, or
+    // if it is not known.
+    string                    client_address     = 19;
+    MachineEventAddressSource client_address_source = 20;
+}
+
+// MachineEventKey describes the pre-auth key that let the machine in.
+message MachineEventKey {
+    uint64                    id         = 1;
+    bool                      reusable   = 2;
+    bool                      ephemeral  = 3;
+    // Empty if the key was deleted before the event was stored. Then nothing but
+    // the ID is known.
+    google.protobuf.Timestamp created_at = 4;
+    // How many machines there were with this key, including this one. 0: not known.
+    // It is not counted any more, because the number could be wrong by the time
+    // the event is stored.
+    uint32                    machines   = 5;
+}
+
+message WatchMachineEventsRequest {
+    // Events after this sequence are sent. If the log has not got that far, the
+    // call fails with OUT_OF_RANGE: it is not the log that the client knows.
+    uint64 after_sequence = 1;
+    // Start after the newest event and ignore after_sequence.
+    bool   from_now       = 2;
+    // The log that after_sequence belongs to. If it is set and the server has
+    // another one, the call fails with OUT_OF_RANGE.
+    string log_id         = 3;
+}
+
+// WatchMachineEventsResponse has either an event or a position. The position
+// comes first, and then again and again as a sign of life.
+message WatchMachineEventsResponse {
+    oneof content {
+        MachineEventPosition position = 1;
+        MachineEvent         event    = 2;
+    }
+}
+
+message MachineEventPosition {
+    uint64 newest_sequence  = 1;
+    // Events up to this sequence were cleaned up. If it is higher than the last
+    // sequence that the client has, the client missed events.
+    uint64 removed_sequence = 2;
+    // Changes when the log is made anew. log_id and sequence together identify
+    // an event.
+    string log_id           = 3;
+}

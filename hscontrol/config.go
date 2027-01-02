@@ -92,6 +92,20 @@ type Config struct {
 	ACL ACLConfig
 
 	Policy PolicyConfig
+
+	MachineEvents MachineEventsConfig
+}
+
+// MachineEventsConfig switches the log of machine events on.
+type MachineEventsConfig struct {
+	Enabled bool
+	// Retention is how long events are kept.
+	Retention time.Duration
+	// MaxSubscribers limits how many clients can watch at the same time.
+	MaxSubscribers int
+	// TrustedProxies may name the address of a client with X-Real-IP. If it is
+	// empty, events have no address.
+	TrustedProxies []netip.Prefix
 }
 
 type TLSConfig struct {
@@ -174,6 +188,10 @@ func LoadConfig(path string, isFile bool) error {
 	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	viper.AutomaticEnv()
 	viper.SetDefault("policy.mode", "file")
+
+	viper.SetDefault("machine_events.enabled", false)
+	viper.SetDefault("machine_events.retention", "168h")
+	viper.SetDefault("machine_events.max_subscribers", 4)
 
 	viper.SetDefault("tls_letsencrypt_cache_dir", "/var/www/.cache")
 	viper.SetDefault("tls_letsencrypt_challenge_type", http01ChallengeType)
@@ -563,6 +581,17 @@ func GetHeadscaleConfig() (*Config, error) {
 		parsedPrefixes = append(parsedPrefixes, prefix)
 	}
 
+	trustedProxies := []netip.Prefix{}
+
+	for i, network := range viper.GetStringSlice("machine_events.trusted_proxies") {
+		proxy, err := netip.ParsePrefix(network)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse machine_events.trusted_proxies[%d]: %w", i, err)
+		}
+
+		trustedProxies = append(trustedProxies, proxy)
+	}
+
 	prefixes := make([]netip.Prefix, 0, len(parsedPrefixes))
 	{
 		// dedup
@@ -636,6 +665,13 @@ func GetHeadscaleConfig() (*Config, error) {
 		TLS: GetTLSConfig(),
 
 		DNSConfig: dnsConfig,
+
+		MachineEvents: MachineEventsConfig{
+			Enabled:        viper.GetBool("machine_events.enabled"),
+			Retention:      viper.GetDuration("machine_events.retention"),
+			MaxSubscribers: viper.GetInt("machine_events.max_subscribers"),
+			TrustedProxies: trustedProxies,
+		},
 
 		ACMEEmail: viper.GetString("acme_email"),
 		ACMEURL:   viper.GetString("acme_url"),

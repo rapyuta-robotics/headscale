@@ -181,9 +181,17 @@ func (h *Headscale) SetMachineUser(machine *Machine, username string) error {
 	if err != nil {
 		return err
 	}
+	previous := machine.User.Name
+
 	machine.User = *user
-	if result := h.db.Save(&machine); result.Error != nil {
-		return result.Error
+	if err := h.saveMachine(machine, func() *MachineEvent {
+		event := newMachineEvent(v1.MachineEventType_MACHINE_EVENT_TYPE_MOVED, machine)
+		event.PreviousUser = previous
+		event.UserID, event.UserName = user.ID, user.Name
+
+		return event
+	}); err != nil {
+		return err
 	}
 
 	if err := h.LoadPrefetchMachinesFromDB(); err != nil {

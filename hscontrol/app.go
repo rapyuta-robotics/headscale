@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/reflection"
@@ -72,6 +73,9 @@ const (
 	// Default gRPC limit is 4 MiB; the DB-backed ACL policy and large
 	// node lists exceed it, so raise to 64 MiB.
 	grpcMaxMsgSize = 64 << 20
+
+	grpcKeepaliveTime    = 30 * time.Second
+	grpcKeepaliveTimeout = 10 * time.Second
 
 	DisabledClientAuth = "disabled"
 	RelaxedClientAuth  = "relaxed"
@@ -108,6 +112,9 @@ type Headscale struct {
 	// aclUpdateMutex serialises ACL filter rebuilds. A rebuild walks every
 	// machine for every rule, so concurrent rebuilds only multiply the cost.
 	aclUpdateMutex sync.Mutex
+
+	// machineEvents is nil unless the log of machine events is switched on.
+	machineEvents *machineEventLog
 
 	shutdownChan       chan struct{}
 	pollNetMapStreamWG sync.WaitGroup
@@ -180,6 +187,10 @@ func NewHeadscale(cfg *Config) (*Headscale, error) {
 	err = app.initDB()
 	if err != nil {
 		return nil, err
+	}
+
+	if cfg.MachineEvents.Enabled {
+		app.machineEvents = newMachineEventLog(cfg.MachineEvents)
 	}
 
 	if cfg.OIDC.Issuer != "" {
@@ -268,7 +279,7 @@ func (h *Headscale) expireEphemeralNodesWorker() {
 			return
 		}
 
-		for _, machine := range machines {
+		for index, machine := range machines {
 			if machine.isEphemeral() && machine.LastSeen != nil &&
 				time.Now().
 					After(machine.LastSeen.Add(h.cfg.EphemeralNodeInactivityTimeout)) {
@@ -277,7 +288,10 @@ func (h *Headscale) expireEphemeralNodesWorker() {
 					Str("machine", machine.Hostname).
 					Msg("Ephemeral client removed from database")
 
-				err = h.db.Unscoped().Delete(machine).Error
+				err = h.removeMachine(
+					&machines[index],
+					v1.MachineEventType_MACHINE_EVENT_TYPE_EPHEMERAL_REMOVED,
+				)
 				if err != nil {
 					log.Error().
 						Err(err).
@@ -324,7 +338,11 @@ func (h *Headscale) expireExpiredMachinesWorker() {
 			if machine.isExpired() &&
 				machine.Expiry.After(h.getLastStateChange(user)) {
 				usersChanged[user.Name] = user
-				err := h.ExpireMachine(&machines[index])
+				err := h.expireMachine(
+					&machines[index],
+					v1.MachineEventType_MACHINE_EVENT_TYPE_EXPIRED,
+					clientAddress{},
+				)
 				if err != nil {
 					log.Error().
 						Err(err).
@@ -350,6 +368,30 @@ func (h *Headscale) grpcAuthenticationInterceptor(ctx context.Context,
 	info *grpc.UnaryServerInfo,
 	handler grpc.UnaryHandler,
 ) (interface{}, error) {
+	if err := h.authenticateGRPC(ctx); err != nil {
+		return ctx, err
+	}
+
+	return handler(ctx, req)
+}
+
+// grpcStreamAuthenticationInterceptor authenticates streaming calls like unary
+// calls.
+func (h *Headscale) grpcStreamAuthenticationInterceptor(
+	srv interface{},
+	stream grpc.ServerStream,
+	info *grpc.StreamServerInfo,
+	handler grpc.StreamHandler,
+) error {
+	if err := h.authenticateGRPC(stream.Context()); err != nil {
+		return err
+	}
+
+	return handler(srv, stream)
+}
+
+// authenticateGRPC checks the API key of a call.
+func (h *Headscale) authenticateGRPC(ctx context.Context) error {
 	// Check if the request is coming from the on-server client.
 	// This is not secure, but it is to maintain maintainability
 	// with the "legacy" database-based client
@@ -369,7 +411,7 @@ func (h *Headscale) grpcAuthenticationInterceptor(ctx context.Context,
 			Str("client_address", client.Addr.String()).
 			Msg("Retrieving metadata is failed")
 
-		return ctx, status.Errorf(
+		return status.Errorf(
 			codes.InvalidArgument,
 			"Retrieving metadata is failed",
 		)
@@ -382,7 +424,7 @@ func (h *Headscale) grpcAuthenticationInterceptor(ctx context.Context,
 			Str("client_address", client.Addr.String()).
 			Msg("Authorization token is not supplied")
 
-		return ctx, status.Errorf(
+		return status.Errorf(
 			codes.Unauthenticated,
 			"Authorization token is not supplied",
 		)
@@ -396,7 +438,7 @@ func (h *Headscale) grpcAuthenticationInterceptor(ctx context.Context,
 			Str("client_address", client.Addr.String()).
 			Msg(`missing "Bearer " prefix in "Authorization" header`)
 
-		return ctx, status.Error(
+		return status.Error(
 			codes.Unauthenticated,
 			`missing "Bearer " prefix in "Authorization" header`,
 		)
@@ -410,7 +452,7 @@ func (h *Headscale) grpcAuthenticationInterceptor(ctx context.Context,
 			Str("client_address", client.Addr.String()).
 			Msg("failed to validate token")
 
-		return ctx, status.Error(codes.Internal, "failed to validate token")
+		return status.Error(codes.Internal, "failed to validate token")
 	}
 
 	if !valid {
@@ -418,10 +460,10 @@ func (h *Headscale) grpcAuthenticationInterceptor(ctx context.Context,
 			Str("client_address", client.Addr.String()).
 			Msg("invalid token")
 
-		return ctx, status.Error(codes.Unauthenticated, "invalid token")
+		return status.Error(codes.Unauthenticated, "invalid token")
 	}
 
-	return handler(ctx, req)
+	return nil
 }
 
 func (h *Headscale) httpAuthenticationMiddleware(next http.Handler) http.Handler {
@@ -578,6 +620,10 @@ func (h *Headscale) Serve() error {
 
 	go h.failoverSubnetRoutes(updateInterval)
 
+	if h.machineEvents != nil {
+		go h.keepMachineEvents()
+	}
+
 	if zl.GlobalLevel() == zl.TraceLevel {
 		zerolog.RespLog = true
 	} else {
@@ -681,6 +727,12 @@ func (h *Headscale) Serve() error {
 					zerolog.NewUnaryServerInterceptor(),
 				),
 			),
+			grpc.StreamInterceptor(h.grpcStreamAuthenticationInterceptor),
+			// Notices clients of a stream that are gone without a word.
+			grpc.KeepaliveParams(keepalive.ServerParameters{
+				Time:    grpcKeepaliveTime,
+				Timeout: grpcKeepaliveTimeout,
+			}),
 		}
 
 		if tlsConfig != nil {
@@ -813,10 +865,11 @@ func (h *Headscale) Serve() error {
 				if err := httpServer.Shutdown(ctx); err != nil {
 					log.Error().Err(err).Msg("Failed to shutdown http")
 				}
-				grpcSocket.GracefulStop()
+				h.machineEvents.close()
+				stopGRPC(grpcSocket)
 
 				if grpcServer != nil {
-					grpcServer.GracefulStop()
+					stopGRPC(grpcServer)
 					grpcListener.Close()
 				}
 
@@ -827,6 +880,8 @@ func (h *Headscale) Serve() error {
 
 				// Stop listening (and unlink the socket if unix type):
 				socketListener.Close()
+
+				h.machineEvents.finish()
 
 				// Close db connections
 				db, err := h.db.DB()
@@ -853,6 +908,15 @@ func (h *Headscale) Serve() error {
 	})
 
 	return errorGroup.Wait()
+}
+
+// stopGRPC stops a server gracefully, but doesn't wait forever for a stream
+// whose client has stopped reading.
+func stopGRPC(server *grpc.Server) {
+	timer := time.AfterFunc(HTTPShutdownTimeout, server.Stop)
+	defer timer.Stop()
+
+	server.GracefulStop()
 }
 
 func (h *Headscale) getTLSSettings() (*tls.Config, error) {

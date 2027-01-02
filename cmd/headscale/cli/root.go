@@ -51,7 +51,7 @@ func initConfig() {
 
 	cfg, err := hscontrol.GetHeadscaleConfig()
 	if err != nil {
-		log.Fatal().Caller().Err(err)
+		log.Fatal().Caller().Err(err).Msg("Error in the configuration")
 	}
 
 	machineOutput := HasMachineOutputFlag()
