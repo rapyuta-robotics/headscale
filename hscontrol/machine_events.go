@@ -34,7 +34,7 @@ const (
 	machineEventsStop = 2 * time.Second
 )
 
-var errMachineEventsEnded = status.Error(codes.Unavailable, "server is stopping")
+var errMachineEventsStopped = status.Error(codes.Unavailable, "server is stopping")
 
 // machineEventList has the events that were not sent yet. It is only in memory: a
 // change never waits for it, and what is in it is gone when the server ends. One
@@ -62,10 +62,8 @@ type machineEventList struct {
 	// sending is one more event, which is on its way. It may come back, so its place
 	// stays reserved.
 	sending *v1.MachineEvent
-	// changing is the number of changes under way. ended says that a client was told
-	// that nothing comes any more, so there are no changes after that.
-	changing int
-	ended    bool
+	// stopped says that no client gets anything any more.
+	stopped bool
 	// sequence is the number of the newest event, sent the one of the last event
 	// that was given to a connection.
 	sequence, sent, dropped uint64
@@ -84,21 +82,24 @@ func newMachineEventList() *machineEventList {
 	}
 }
 
-// close lets the streams send the rest and end.
+// close lets the streams send the rest and end. A machine can still join until the
+// database is closed, so no client is ever told that it has everything.
 func (l *machineEventList) close() {
 	if l != nil {
 		l.doneOnce.Do(func() { close(l.done) })
 	}
 }
 
-// logRest says what was not sent when the server stops.
-func (l *machineEventList) logRest() {
+// stop logs what was not sent, and lets add log what still comes.
+func (l *machineEventList) stop() {
 	if l == nil {
 		return
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	l.stopped = true
 
 	if lost := len(l.waiting); lost > 0 {
 		log.Warn().Int("events", lost).Msg("Machine events were not sent before the stop")
@@ -132,12 +133,15 @@ func (l *machineEventList) add(describe func() *v1.MachineEvent) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Only the expiry worker still comes here then, and not with a change.
-	if l.ended {
+	l.sequence++
+
+	if l.stopped {
+		l.drop()
+		log.Warn().Msg("A machine event came too late to be sent")
+
 		return
 	}
 
-	l.sequence++
 	event.Sequence = l.sequence
 	l.waiting = append(l.waiting, event)
 	machineEvents.WithLabelValues(event.GetType().String()).Inc()
@@ -203,22 +207,15 @@ func (l *machineEventList) taken(event *v1.MachineEvent, sent bool) {
 	}
 }
 
-// status returns nil after the end, because the last status has to stay the last.
-// With last, it is the end, if that is certain.
-func (l *machineEventList) status(active, last bool) *v1.WatchMachineEventsResponse {
+func (l *machineEventList) status(active bool) *v1.WatchMachineEventsResponse {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.ended {
-		return nil
-	}
-
 	l.statuses++
-	l.ended = last && len(l.waiting) == 0 && l.sending == nil && l.changing == 0
 
 	now := &v1.MachineEventStatus{
 		ProcessId: l.process, StartedAt: timestamppb.New(l.started), Number: l.statuses, Active: active,
-		Sent: l.sent, Dropped: l.dropped, Ended: l.ended,
+		Sent: l.sent, Dropped: l.dropped,
 	}
 
 	// The first one is not always the oldest: an expiry has the time of the expiry.
@@ -268,19 +265,11 @@ func (l *machineEventList) watch(
 		end = time.After(time.Until(deadline) * 9 / 10) //nolint:gomnd // Leaves some time.
 	}
 
-	report := func(active, last bool) error {
-		if now := l.status(active, last); now != nil {
-			return send(now)
-		}
-
-		return errMachineEventsEnded
-	}
-
 	// While another client gets the events, this one waits for its place.
 	place, wake := l.reader, (chan struct{})(nil)
 	active := func() bool { return place == nil }
 
-	if err := report(false, false); err != nil {
+	if err := send(l.status(false)); err != nil {
 		return err
 	}
 
@@ -291,12 +280,12 @@ func (l *machineEventList) watch(
 
 			place, wake = nil, l.wake
 
-			if err := report(true, false); err != nil {
+			if err := send(l.status(true)); err != nil {
 				return err
 			}
 		case <-wake:
 		case <-ticker.C:
-			if err := report(active(), false); err != nil {
+			if err := send(l.status(active())); err != nil {
 				return err
 			}
 		case <-ctx.Done():
@@ -304,18 +293,14 @@ func (l *machineEventList) watch(
 		case <-end:
 			return status.Error(codes.Unavailable, "the deadline is near, connect again")
 		case <-l.done:
-			if !active() {
-				return errMachineEventsEnded
-			}
-
-			for more := true; more; {
+			for more := active(); more; {
 				var err error
 				if more, err = l.sendWaiting(ctx, send); err != nil {
 					return err
 				}
 			}
 
-			return report(true, true)
+			return errMachineEventsStopped
 		}
 
 		if active() {
@@ -332,9 +317,8 @@ func (l *machineEventList) watch(
 }
 
 // sendWaiting gives a portion of the events to the connection, and says if there
-// may be more. That doesn't mean
-// that the client has them: if the connection breaks, the numbers show what is
-// missing.
+// may be more. That doesn't mean that the client has them: if the connection
+// breaks, the numbers show what is missing.
 func (l *machineEventList) sendWaiting(
 	ctx context.Context,
 	send func(*v1.WatchMachineEventsResponse) error,
@@ -360,41 +344,10 @@ func (l *machineEventList) sendWaiting(
 	return true, nil
 }
 
-// begin and finish are around a change. It is refused after the end, because
-// nobody would hear of it.
-func (l *machineEventList) begin() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.ended {
-		return errMachineEventsEnded
-	}
-
-	l.changing++
-
-	return nil
-}
-
-func (l *machineEventList) finish() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.changing--
-}
-
 // recordMachineEvents makes a change and describes it afterwards. The change does
 // nothing more than without the list.
 func (h *Headscale) recordMachineEvents(change func() error, describe ...func() *v1.MachineEvent) error {
-	if h.machineEvents == nil {
-		return change()
-	}
-
-	if err := h.machineEvents.begin(); err != nil {
-		return err
-	}
-	defer h.machineEvents.finish()
-
-	if err := change(); err != nil {
+	if err := change(); err != nil || h.machineEvents == nil {
 		return err
 	}
 

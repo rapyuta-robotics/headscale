@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -493,9 +492,8 @@ func TestWatchMachineEvents(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("rest-%d", i), second.next().GetEvent().GetHostname())
 	}
 
-	assert.True(t, second.next().GetStatus().GetEnded())
 	_, err := second.stream.Recv()
-	assert.ErrorIs(t, err, io.EOF)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
 }
 
 func TestStopWithoutAClient(t *testing.T) {
@@ -506,7 +504,7 @@ func TestStopWithoutAClient(t *testing.T) {
 	started := time.Now()
 
 	app.machineEvents.close()
-	app.machineEvents.logRest()
+	app.machineEvents.stop()
 	assert.Less(t, time.Since(started), time.Second)
 	assert.Len(t, waiting(app), 1)
 }
@@ -538,7 +536,7 @@ func TestBrokenConnectionKeepsTheEvent(t *testing.T) {
 	}
 
 	require.ErrorIs(t, l.watch(context.Background(), collect(1)), broken)
-	assert.EqualValues(t, 1, l.status(false, false).GetStatus().GetSent())
+	assert.EqualValues(t, 1, l.status(false).GetStatus().GetSent())
 
 	l.close()
 	// The place is free, but a closed list may end the stream before that.
@@ -558,7 +556,7 @@ func TestFullListDropsTheOldest(t *testing.T) {
 
 	assert.Len(t, l.waiting, machineEventsLimit)
 	assert.EqualValues(t, 4, l.waiting[0].GetSequence(), "the numbers of the lost ones are left out")
-	assert.EqualValues(t, 3, l.status(false, false).GetStatus().GetDropped())
+	assert.EqualValues(t, 3, l.status(false).GetStatus().GetDropped())
 }
 
 func TestPanicInADescriptionCostsOnlyTheEvent(t *testing.T) {
@@ -570,7 +568,7 @@ func TestPanicInADescriptionCostsOnlyTheEvent(t *testing.T) {
 	assert.NotZero(t, machine.ID)
 	assert.Empty(t, waiting(app))
 
-	now := app.machineEvents.status(false, false).GetStatus()
+	now := app.machineEvents.status(false).GetStatus()
 	assert.EqualValues(t, 1, now.GetDropped())
 
 	app.machineEvents.add(func() *v1.MachineEvent { return new(v1.MachineEvent) })
@@ -686,7 +684,7 @@ func TestEventComesBackToAFullList(t *testing.T) {
 	assert.Len(t, l.waiting, machineEventsLimit)
 	assert.EqualValues(t, 1, l.waiting[0].GetSequence())
 
-	now := l.status(false, false).GetStatus()
+	now := l.status(false).GetStatus()
 	assert.EqualValues(t, 6, now.GetDropped())
 	assert.EqualValues(t, machineEventsLimit, l.sequence-now.GetDropped(), "nothing is lost without a count")
 }
@@ -787,13 +785,15 @@ func TestSteadyLoad(t *testing.T) {
 	assert.Empty(t, l.reader)
 }
 
-// A change that is under way when the server stops may come too late. Then there
-// is no clean end, and neither side waits for the other.
+// A change that is under way when the server stops is made as always. Its event is
+// counted as lost, and nobody was told that there is nothing more.
 func TestStopDuringAChange(t *testing.T) {
 	app := eventsApp(t, true)
 	conn, ctx := eventsServer(t, app)
 	client := follow(t, conn, ctx)
 	client.place()
+	user(t, app, "one")
+	key := preAuthKey(t, app, "one", true, false)
 
 	begun, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 
@@ -809,51 +809,17 @@ func TestStopDuringAChange(t *testing.T) {
 	<-begun
 	app.machineEvents.close()
 
-	last := client.next().GetStatus()
-	require.NotNil(t, last)
-	assert.False(t, last.GetEnded())
-
 	_, err := client.stream.Recv()
-	require.ErrorIs(t, err, io.EOF)
+	assert.Equal(t, codes.Unavailable, status.Code(err), "no clean end")
+
+	app.machineEvents.stop()
 	close(release)
 	require.NoError(t, <-done)
-	assert.Len(t, waiting(app), 1)
-}
+	assert.EqualValues(t, 1, app.machineEvents.dropped)
 
-// After a clean end there is no other status, and no change that nobody hears of.
-func TestNothingAfterTheEnd(t *testing.T) {
-	app := eventsApp(t, true)
-	conn, ctx := eventsServer(t, app)
-	first, second := follow(t, conn, ctx), (*follower)(nil)
-	first.place()
-
-	second = follow(t, conn, ctx)
-	highest := second.next().GetStatus().GetNumber()
-
-	app.machineEvents.close()
-
-	last := first.next().GetStatus()
-	assert.True(t, last.GetEnded())
-	assert.Greater(t, last.GetNumber(), highest)
-
-	_, err := second.stream.Recv()
-	assert.Equal(t, codes.Unavailable, status.Code(err))
-
-	nothing := func(*v1.WatchMachineEventsResponse) error {
-		t.Error("a status after the end")
-
-		return nil
-	}
-	require.Error(t, app.machineEvents.watch(ctx, nothing))
-
-	err = app.recordMachineEvents(func() error {
-		t.Error("a change after the end")
-
-		return nil
-	}, anEvent)
-	assert.Equal(t, codes.Unavailable, status.Code(err))
-
-	app.machineEvents.add(anEvent)
+	// Also one that begins after that.
+	join(t, app, "late", key)
+	assert.EqualValues(t, 2, app.machineEvents.dropped)
 	assert.Empty(t, waiting(app))
 }
 
@@ -863,7 +829,7 @@ func TestOldestEvent(t *testing.T) {
 		l.add(func() *v1.MachineEvent { return &v1.MachineEvent{Time: timestamppb.New(now.Add(-ago))} })
 	}
 	oldest := func() time.Duration {
-		return now.Sub(l.status(false, false).GetStatus().GetOldest().AsTime()).Round(time.Millisecond)
+		return now.Sub(l.status(false).GetStatus().GetOldest().AsTime()).Round(time.Millisecond)
 	}
 
 	add(time.Second)
@@ -880,7 +846,7 @@ func TestOldestEvent(t *testing.T) {
 	l.pop()
 	l.pop()
 	l.taken(nil, true)
-	assert.Nil(t, l.status(false, false).GetStatus().GetOldest())
+	assert.Nil(t, l.status(false).GetStatus().GetOldest())
 }
 
 func TestLongName(t *testing.T) {

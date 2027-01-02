@@ -103,6 +103,8 @@ message WatchMachineEventsResponse {
 }
 
 // MachineEventStatus is about the server process that has the events.
+// If the process changes, events of the old one may be missing: a machine can join
+// until the very end of a process, so the server never says that it sent everything.
 message MachineEventStatus {
     // Changes with every start. process_id and sequence together identify an event.
     string                    process_id = 1;
@@ -120,7 +122,4 @@ message MachineEventStatus {
     // The earliest time of all events that are waiting or on their way. Empty if
     // there is none.
     google.protobuf.Timestamp oldest     = 7;
-    // The server is stopping, everything was sent and nothing comes after this. It
-    // stays false if a change was still under way: then events may be missing.
-    bool                      ended      = 8;
 }
